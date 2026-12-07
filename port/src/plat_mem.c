@@ -279,12 +279,25 @@ int __wrap_main(int argc, char **argv) {
 /* -------------------------------------------------------------------------------------------------------- Linux */
 #include <sys/mman.h>
 #include <unistd.h>
+#if defined(BT4_PS5_BUILD) && !defined(MAP_ANONYMOUS) && defined(MAP_ANON)
+#define MAP_ANONYMOUS MAP_ANON
+#endif
 
 static void map(uint32_t addr, uint32_t size, const char *what) {
-    void *p = mmap((void *)(uintptr_t)addr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
-                   -1, 0);
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#if defined(MAP_FIXED_NOREPLACE)
+    flags |= MAP_FIXED_NOREPLACE;
+#elif defined(BT4_PS5_BUILD) && defined(MAP_EXCL)
+    flags |= MAP_FIXED | MAP_EXCL;
+#elif !defined(BT4_PS5_BUILD)
+    flags |= MAP_FIXED_NOREPLACE;
+#endif
+    void *p = mmap((void *)(uintptr_t)addr, size, PROT_READ | PROT_WRITE, flags, -1, 0);
 
     if (p != (void *)(uintptr_t)addr) {
+        if (p != MAP_FAILED) {
+            munmap(p, size);
+        }
         fprintf(stderr, "bt3: cannot map %s at 0x%08X\n", what, addr);
         exit(2);
     }
@@ -305,7 +318,9 @@ static void map_heap(void) {
        Below the program at 0x20000000 on purpose: the C library's own heap starts at a random place in the
        gigabyte ABOVE the program, and a fixed address there (this stack used to be at 0x60000000) is sometimes
        taken, which stopped the program at start now and then. */
+#if !defined(BT4_PS5_BUILD)
 #include <malloc.h>
+#endif
 #include <pthread.h>
 #define STACK_BASE 0x02000000u
 #define STACK_SIZE 0x01000000u
@@ -340,6 +355,10 @@ int __wrap_main(int argc, char **argv) {
         return 2;
     }
     pthread_join(th, NULL);
+#if defined(BT4_PS5_BUILD)
+    extern void Bt4PS5_Exit(int status) __attribute__((noreturn));
+    Bt4PS5_Exit(sResult);
+#endif
     return sResult;
 }
 #endif
@@ -392,7 +411,9 @@ static void Port_LoadGameData(void) {
     size_t listSize = 0, elfSize = 0, srcSize[2] = {0, 0};
     uint64_t hash = 0xCBF29CE484222325ull, want;
     uint32_t count, i, k;
-#ifdef _WIN32
+#if defined(BT4_PS5_BUILD)
+    long n = snprintf(exe, sizeof(exe), "/app0/BT4decomp");
+#elif defined(_WIN32)
     long n = (long)GetModuleFileNameA(NULL, exe, sizeof(exe) - 1);
 #elif defined(__APPLE__)
     uint32_t exeSize = sizeof(exe) - 1;
@@ -598,6 +619,10 @@ void Port_HeapRegion(uint8_t **base, uint32_t *size) {
 static void low_region_take(void);
 #endif
 __attribute__((constructor)) static void Port_MapMemory(void) {
+#if defined(BT4_PS5_BUILD)
+    extern void Bt4PS5_ProcessSetup(void);
+    Bt4PS5_ProcessSetup();
+#endif
 #ifdef _WIN32
     /* The program only works at the address it was linked for (the game's pointers are 4 bytes and absolute). It
        carries no relocation table, so Windows has to load it there; should it be somewhere else all the same (a
@@ -627,8 +652,10 @@ __attribute__((constructor)) static void Port_MapMemory(void) {
     map(STACK_BASE, STACK_SIZE, "the game thread's stack");
     low_region_take(); /* the region of Port_LowAlloc, now (see there) */
 #elif defined(__x86_64__) && !defined(_WIN32)
+#if !defined(BT4_PS5_BUILD)
     mallopt(M_MMAP_MAX, 0);
     mallopt(M_ARENA_MAX, 1);
+#endif
     map(STACK_BASE, STACK_SIZE, "the game thread's stack");
     low_region_take(); /* the region of Port_LowAlloc, now (see there) */
 #endif
@@ -677,6 +704,29 @@ static void low_region_take(void) {
         sLowArena = map_at(LOW_ARENA_BASE, LOW_ARENA_SIZE); /* (pages are only taken as they are first used) */
         if (sLowArena == NULL) {
             fprintf(stderr, "bt3: the window has no room for the port's own blocks\n");
+            exit(2);
+        }
+#elif defined(BT4_PS5_BUILD)
+        /* Prospero does not provide Linux's MAP_32BIT or MAP_NORESERVE. Ask
+           for the deterministic game window without replacing any mapping. */
+#if defined(MAP_FIXED_NOREPLACE)
+        sLowArena = mmap((void *)(uintptr_t)LOW_ARENA_BASE, LOW_ARENA_SIZE,
+                         PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+#elif defined(MAP_EXCL)
+        sLowArena = mmap((void *)(uintptr_t)LOW_ARENA_BASE, LOW_ARENA_SIZE,
+                         PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_EXCL, -1, 0);
+#else
+        sLowArena = mmap((void *)(uintptr_t)LOW_ARENA_BASE, LOW_ARENA_SIZE,
+                         PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (sLowArena != (uint8_t *)(uintptr_t)LOW_ARENA_BASE && sLowArena != MAP_FAILED) {
+            munmap(sLowArena, LOW_ARENA_SIZE);
+            sLowArena = MAP_FAILED;
+        }
+#endif
+        if (sLowArena == MAP_FAILED || sLowArena != (uint8_t *)(uintptr_t)LOW_ARENA_BASE) {
+            fprintf(stderr, "bt4: Prospero could not reserve the low game-address arena\n");
             exit(2);
         }
 #else

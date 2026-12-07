@@ -1,6 +1,16 @@
 /* Supabase Auth + PostgREST + private Realtime inbox. No game/audio relay API.
  * Network work is owned by one background thread. Credentials are never logged.
  */
+#if defined(BT4_PS5_BUILD)
+#include "supabase_signal.h"
+extern "C" const char *Bt4Signal_Project(void) { return "https://mhgksaiitqoijnatpurf.supabase.co"; }
+extern "C" int Bt4Signal_Open(void) { return 0; }
+extern "C" int Bt4Signal_Status(void) { return -1; }
+extern "C" void Bt4Signal_Listen(int, int) {}
+extern "C" int Bt4Signal_Command(int, unsigned, const char *, const char *) { return 0; }
+extern "C" int Bt4Signal_Read(int, char *, size_t) { return 0; }
+extern "C" void Bt4Signal_Close(void) {}
+#else
 #include <SDL3/SDL.h>
 #include <stdio.h>
 #include <string.h>
@@ -205,3 +215,4 @@ extern "C" void Bt4Signal_Close(void){
     state.quit=true;wake(nullptr);if(state.thread)SDL_WaitThread(state.thread,nullptr);state.thread=nullptr;
     if(state.wake)SDL_DestroySemaphore(state.wake);state.wake=nullptr;std::lock_guard<std::mutex> g(state.lock);state.jobs.clear();state.consumers=0;for(auto &q:state.events)q.clear();
 }
+#endif

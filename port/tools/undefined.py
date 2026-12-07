@@ -8,7 +8,7 @@ import buildkey
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 # The build variants (BT3_CC): see toolchain.py.
-from toolchain import VARIANT, WIN, MAC, BITS64, PREFIX, CLANG_TARGET, OBJ, DATA, sdl3, llvm
+from toolchain import VARIANT, WIN, MAC, PS5, BITS64, PREFIX, CLANG_TARGET, OBJ, DATA, sdl3, llvm
 
 # macOS / arm64: x86 code-generation flags have no meaning there. Software float is not a front-end option on arm64:
 # the IR is made as usual and the code generator is told there is no floating-point unit (llc -mattr, below), which
@@ -28,6 +28,21 @@ def variant(cmd):
         cc = llvm("clang++" if cmd[0] == "g++" else "clang") if soft else ("clang++" if cmd[0] == "g++" else "clang")
         target = CLANG_TARGET if soft else ["-arch", "arm64", "-mmacosx-version-min=11.0", f"-I{os.environ.get('BT3_SDL3', '/opt/homebrew/opt/sdl3')}/include"]
         return [cc] + target + [f"-I{os.environ.get('BT3_CURL', '/opt/homebrew/opt/curl')}/include"] + [a for a in cmd[1:] if a not in MAC_DROP] + (["-fms-extensions"] + MAC_FLAGS if soft else [])
+    if PS5:
+        compiler = os.environ.get("BT3_PS5_CXX" if cmd[0] == "g++" else "BT3_PS5_CC")
+        if not compiler:
+            compiler = str(ROOT / "port/ps5/prospero-clang.sh")
+        ps2_float_flags = {"-msoft-float", "-mno-sse", "-mno-mmx"}
+        args = ["-m64" if a == "-m32" else a for a in cmd[1:]
+                if a != "-malign-double" and a not in ps2_float_flags]
+        for sdl_include in (
+            pathlib.Path(os.environ.get("BT3_PS5_SDL_SOURCE", ROOT / "port/build/ps5-deps/SDL")) / "include",
+            pathlib.Path(os.environ.get("BT3_PS5_SDL_BUILD", ROOT / "port/build/ps5-sdl")) / "include",
+        ):
+            if sdl_include.is_dir() and not any(a.startswith("-I") and str(sdl_include) in a for a in args):
+                args.insert(0, f"-I{sdl_include}")
+        return [compiler] + args + ["-fms-extensions", "-msse2", "-mfpmath=sse",
+                                    "-Wno-error=return-mismatch"]
     if BITS64:
         cmd = ["-m64" if a == "-m32" else a for a in cmd if a != "-malign-double"]
     if WIN:
@@ -87,7 +102,7 @@ def compile_ee(cmd, src, o):
         return r
     i = pathlib.Path(str(o)[:-2] + ".i")
     i.write_text(eeconst.transform(r.stdout))
-    if BITS64 and (cmd[0] == "clang" or MAC) and not o.name.startswith("nl_"):  # the game's pointers: 4 bytes (not the maths library: no game text)
+    if BITS64 and (cmd[0] == "clang" or MAC or PS5) and not o.name.startswith("nl_"):  # the game's pointers: 4 bytes (not the maths library: no game text)
         import ptr32
         std = next((a for a in cmd if a.startswith("-std=")), "-std=gnu89")
         try:
@@ -97,7 +112,7 @@ def compile_ee(cmd, src, o):
         except RuntimeError as e:
             return subprocess.CompletedProcess(cmd, 1, "", f"ptr32: {e}\n")
         i.write_text(text, encoding="latin-1")
-    if cmd[0] == "clang" or MAC:  # no -fpreprocessed: the input is named as preprocessed, and the forced includes are dropped
+    if cmd[0] == "clang" or MAC or PS5:  # no -fpreprocessed: the input is named as preprocessed, and the forced includes are dropped
         c2, skip = [], False
         for a in cmd:
             if skip:
@@ -113,11 +128,17 @@ def compile_ee(cmd, src, o):
         if BITS64:  # through LLVM IR: irfix.py repairs what the code generator cannot select for 4-byte pointers
             import irfix
             ll = pathlib.Path(str(o)[:-2] + ".ll")
+            if PS5:
+                c2 += ["-fno-vectorize", "-fno-slp-vectorize"]
             r = subprocess.run(c2 + ["-S", "-emit-llvm", "-x", "cpp-output", str(i), "-o", str(ll)], cwd=ROOT, capture_output=True, text=True)
             if r.returncode:
                 return r
             text, _ = irfix.fix(ll.read_text())
             ll.write_text(text)
+            if PS5:
+                cc = os.environ.get("BT3_PS5_CC", str(ROOT / "port/ps5/prospero-clang.sh"))
+                return subprocess.run([cc, "-O2", "-fno-vectorize", "-fno-slp-vectorize",
+                                       "-c", str(ll), "-o", str(o)], cwd=ROOT, capture_output=True, text=True)
             return subprocess.run(["llc", "-O2", "-filetype=obj", "-relocation-model=static", str(ll), "-o", str(o)], cwd=ROOT, capture_output=True, text=True)
         return subprocess.run(c2 + ["-x", "cpp-output", str(i), "-o", str(o)], cwd=ROOT, capture_output=True, text=True)
     return subprocess.run(cmd + ["-fpreprocessed", str(i), "-o", str(o)], cwd=ROOT, capture_output=True, text=True)
@@ -162,6 +183,10 @@ def main():
                 m = DATA / f.name
                 m.write_text(macho.asm(f.read_text()))
                 r = subprocess.run([llvm("clang")] + CLANG_TARGET + ["-c", "-x", "assembler", str(m), "-o", str(DATA / (f.name[:-2] + ".o"))],
+                                   cwd=ROOT, capture_output=True, text=True)
+            elif PS5:
+                ps5_cc = os.environ.get("BT3_PS5_CC", str(ROOT / "port/ps5/prospero-clang.sh"))
+                r = subprocess.run([ps5_cc, "-c", "-x", "assembler", str(f), "-o", str(DATA / (f.name[:-2] + ".o"))],
                                    cwd=ROOT, capture_output=True, text=True)
             else:
                 r = subprocess.run([PREFIX + "as"] + ([] if WIN else ["--64"]) + [str(f), "-o", str(DATA / (f.name[:-2] + ".o"))], capture_output=True, text=True)

@@ -12,7 +12,7 @@ import re, sys
 
 ARG = re.compile(r'ptr addrspace\(271\)((?: (?:noundef|nonnull|readonly|writeonly|noalias|nocapture|captures\(\w+\)|align \d+|dereferenceable(?:_or_null)?\(\d+\)))*) (%[\w.$-]+|@[\w.$-]+|%"[^"]*"|@"[^"]*")')
 MEM = re.compile(r'@llvm\.mem(cpy|move|set)((?:\.inline)?)((?:\.p\d+)+)\.(i\d+)')
-CALL = re.compile(r'^(\s*(?:%[\w.$-]+ = )?(?:tail |musttail |notail )?call (?:\w+ )*?)addrspace\(271\) (.*)$')
+CALL = re.compile(r'^(\s*(?:%[\w.$-]+ = )?(?:tail |musttail |notail )?call (?:fastcc |coldcc |ccc )?)addrspace\(271\) (.*)$')
 
 CASTED = "ptr addrspace(271) addrspacecast (ptr "
 
@@ -106,6 +106,44 @@ def fix(text):
         if name not in declared:
             extra.append(f"declare void {name}(ptr, {'ptr' if kind != 'set' else 'i8'}, {size}, i1)")
     text = "\n".join(out)
+    # Clang can emit an addrspacecast between two opaque pointers that are
+    # already in address space zero (usually a phi selected from a 32-bit
+    # pointer converted earlier). LLVM rejects addrspacecast ptr -> ptr.
+    alias_line = re.compile(r'^\s*(%[\w.$-]+) = addrspacecast ptr (%[\w.$-]+) to ptr(?:, [^\n]*)?$')
+    fixed, function = [], []
+    in_function = False
+    def flush_function():
+        nonlocal n
+        aliases, body = [], []
+        for item in function:
+            match = alias_line.match(item)
+            if match:
+                aliases.append(match.groups())
+                n += 1
+            else:
+                body.append(item)
+        for dest, source in aliases:
+            token = re.compile(rf'(?<![\w.$-]){re.escape(dest)}(?![\w.$-])')
+            body = [token.sub(source, item) for item in body]
+        fixed.extend(body)
+    for line in text.split("\n"):
+        if line.startswith("define "):
+            if in_function:
+                flush_function()
+                function = []
+            in_function = True
+            function.append(line)
+        elif in_function:
+            function.append(line)
+            if line == "}":
+                flush_function()
+                function = []
+                in_function = False
+        else:
+            fixed.append(line)
+    if function:
+        flush_function()
+    text = "\n".join(fixed)
     if extra:
         text += "\n" + "\n".join(extra) + "\n"
     return text, n

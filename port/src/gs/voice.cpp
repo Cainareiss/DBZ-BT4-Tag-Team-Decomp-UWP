@@ -16,6 +16,8 @@
 #include "../../third_party/voice/json.hpp"
 #ifdef _WIN32
 #include "voice_transport.inc"
+#elif defined(BT4_PS5_BUILD)
+#include "voice_transport_disabled.inc"
 #else
 #include "voice_transport_curl.inc"
 #endif

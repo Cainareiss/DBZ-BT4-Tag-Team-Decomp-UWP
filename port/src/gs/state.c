@@ -34,6 +34,10 @@
 #include "gs_internal.h"
 #include "../port_addr.h"
 
+#if defined(BT4_PS5_BUILD) && !defined(MAP_NORESERVE)
+#define MAP_NORESERVE 0
+#endif
+
 extern void Port_HeapRegion(uint8_t **base, uint32_t *size); /* plat_mem.c */
 
 int gPortResim; /* gs_internal.h: frames are being re-run, without picture or sound */

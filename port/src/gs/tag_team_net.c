@@ -10,6 +10,8 @@
 
 #include "../../include/tag_team_wire.h"
 
+#include <SDL3/SDL.h>
+
 #include <stdio.h>
 
 #include <stdlib.h>
@@ -43,6 +45,7 @@ static void nonblock(TtSocket s){u_long one=1;ioctlsocket(s,FIONBIO,&one);}
 #include <sys/socket.h>
 
 #include <arpa/inet.h>
+#include <netinet/in.h>
 #include <netinet/tcp.h>
 
 #include <unistd.h>
@@ -374,7 +377,11 @@ static TtChannel client={TT_INVALID};static TtRoom state;static uint32_t member;
 
 static char room_code[7],error[128];static time_t last_ping,last_heard;static int connecting;
 
+#if defined(BT4_PS5_BUILD)
+#include "tag_team_ws_disabled.inc"
+#else
 #include "tag_team_ws.h"
+#endif
 #include "tag_team_direct.h"
 #include "tag_team_p2p.h"
 #include "supabase_signal.h"

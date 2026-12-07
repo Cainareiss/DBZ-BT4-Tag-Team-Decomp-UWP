@@ -2467,6 +2467,11 @@ SDL_Window *GsDraw_WindowCreate(int opengl) {
     sDisplaySetting = Port_Setting("display", 0);
     pick = getenv("BT3_DISPLAY") != NULL ? atoi(getenv("BT3_DISPLAY")) : sDisplaySetting;
     sFullscreen = (getenv("BT3_FULLSCREEN") != NULL ? atoi(getenv("BT3_FULLSCREEN")) : Port_Setting("fullscreen", 0)) != 0;
+#if defined(BT4_PS5_BUILD)
+    sDisplaySetting = 0;
+    pick = 0;
+    sFullscreen = 1;
+#endif
     sWantAspect = want;
     SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, "BT4decomp");
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, w);
@@ -2654,6 +2659,11 @@ int GsGpu_Init(void) {
     gsVuIdx = malloc(MAX_VU_IDX * sizeof(uint32_t));
     gsVuUni = malloc(MAX_VU_UNIFORMS * sizeof(Vu0Uniform));
     gsDraws = malloc(MAX_DRAWS * sizeof(GsDraw));
+    /* Prospero has one native presentation route: SDL GPU over linked RADV. */
+#if defined(BT4_PS5_BUILD)
+    sb = &sVulkanBackend;
+    api = NULL;
+#else
     /* Saved choices fall back if unavailable; an explicit test/API request is strict. */
     if (api == NULL || strcmp(api, "auto") == 0) {
         int saved = Port_Setting("gpu_api", 0);
@@ -2682,6 +2692,7 @@ int GsGpu_Init(void) {
         fprintf(stderr, "bt3: unknown BT3_GPU_API=%s (try vulkan, gl, dx12 or auto)\n", api);
         return 0;
     }
+#endif
     int qualityScale = gsScale;
 #ifdef _WIN32
     sPerformanceMode = sb == &sDirect3D9Backend && !getenv("BT4_DX9_QUALITY_TEST");
@@ -2691,6 +2702,10 @@ int GsGpu_Init(void) {
     if (!sb->init()) {
         gsScale = qualityScale; sPerformanceMode = 0;
         sBackend = NULL;
+#if defined(BT4_PS5_BUILD)
+        fprintf(stderr, "bt4: native Vulkan initialization failed: no alternate PS5 renderer\n");
+        return 0;
+#else
         if (api != NULL) { return 0; }
         if (sb != &sVulkanBackend) {
             fprintf(stderr, "bt3: %s unavailable; trying Vulkan\n", sb->name);
@@ -2700,6 +2715,7 @@ int GsGpu_Init(void) {
         fprintf(stderr, "bt3: Vulkan unavailable; trying OpenGL\n");
         sb = &sGlBackend; sBackend = sb;
         if (!sb->init()) { sBackend = NULL; return 0; }
+#endif
     }
 renderer_ready:
     { extern int Port_GameProfileEnglish(void);

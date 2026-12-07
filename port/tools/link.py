@@ -6,7 +6,7 @@ import os, pathlib, re, subprocess
 
 import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from toolchain import ROOT, VARIANT, WIN, MAC, PREFIX, OBJ, DATA, EXE, sdl3
+from toolchain import ROOT, VARIANT, WIN, MAC, PS5, PREFIX, OBJ, DATA, EXE, sdl3
 
 B = ROOT / "port/build"
 
@@ -108,6 +108,18 @@ def link(objs, extra):
 
 def main():
     objs = [str(o) for o in sorted(OBJ.glob("*.o")) + sorted(DATA.glob("*.o"))]
+    if PS5:
+        argsfile = B / "ps5-objects.rsp"
+        argsfile.write_bytes(b"\0".join(p.encode() for p in objs) + b"\0")
+        r = subprocess.run(["bash", str(ROOT / "port/ps5/link-title.sh"), str(argsfile)],
+                           capture_output=True, text=True)
+        if r.stdout:
+            print(r.stdout, end="")
+        if r.stderr:
+            print(r.stderr, end="", file=sys.stderr)
+        if r.returncode:
+            sys.exit(r.returncode)
+        return
     r = link(objs, [])  # first pass: ask the linker what nobody provides (the host C library included)
     need = sorted(set(re.findall(r'^\s+"_(\w+)", referenced from', r.stderr, re.M) if MAC else  # (ld64; GNU ld)
                       re.findall(r"undefined reference to `(\w+)'", r.stderr)))
