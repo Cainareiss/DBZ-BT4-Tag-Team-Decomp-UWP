@@ -21,6 +21,8 @@ provided by the native runtime and public PS5 toolchain.
   rendering.
 - `sceCdSearchFile` resolves the boot-time disc identity lookup against the
   extracted files under the configured game-data root.
+- PS5-only implementations of the missing `wcsnlen`, `wcslcpy`, and `wcslcat`
+  libc helpers.
 - Build-time disabling of online services whose desktop curl/WebRTC transport
   has no native Prospero implementation yet.
 

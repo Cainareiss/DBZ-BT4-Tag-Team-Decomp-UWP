@@ -3,6 +3,55 @@
  * drive: these report success. (Files are served by plat_file.c.)
  */
 #include <stdint.h>
+#ifdef BT4_PS5_BUILD
+#include <wchar.h>
+
+/* Wide-string routines absent from the native Prospero libc link set. */
+size_t wcsnlen(const wchar_t *s, size_t maxlen) {
+    size_t len = 0;
+    while (len < maxlen && s[len] != L'\0') {
+        ++len;
+    }
+    return len;
+}
+
+size_t wcslcpy(wchar_t *dst, const wchar_t *src, size_t dstsize) {
+    size_t srclen = 0;
+    size_t copied = 0;
+    while (src[srclen] != L'\0') {
+        ++srclen;
+    }
+    if (dstsize != 0) {
+        while (copied + 1 < dstsize && src[copied] != L'\0') {
+            dst[copied] = src[copied];
+            ++copied;
+        }
+        dst[copied] = L'\0';
+    }
+    return srclen;
+}
+
+size_t wcslcat(wchar_t *dst, const wchar_t *src, size_t dstsize) {
+    size_t dstlen = 0;
+    size_t srclen = 0;
+    size_t copied = 0;
+    while (dstlen < dstsize && dst[dstlen] != L'\0') {
+        ++dstlen;
+    }
+    while (src[srclen] != L'\0') {
+        ++srclen;
+    }
+    if (dstlen == dstsize) {
+        return dstsize + srclen;
+    }
+    while (copied < srclen && dstlen + copied + 1 < dstsize) {
+        dst[dstlen + copied] = src[copied];
+        ++copied;
+    }
+    dst[dstlen + copied] = L'\0';
+    return dstlen + srclen;
+}
+#endif
 
 int GetThreadId(void) { return 1; }
 int ChangeThreadPriority(int tid, int prio) { (void)tid; (void)prio; return 0; }
