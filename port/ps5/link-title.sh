@@ -149,6 +149,28 @@ else
     echo "Native code package: $app (no game data; it will not boot into gameplay until your extracted game data is staged)"
 fi
 
+for asset in tbo translations; do
+    source_dir="$root/port/$asset"
+    if [[ -d $source_dir ]]; then
+        mkdir -p "$app/$asset"
+        cp -a "$source_dir/." "$app/$asset/"
+    fi
+done
+
+release_content=${BT4_PS5_RELEASE_CONTENT:-}
+if [[ -n $release_content ]]; then
+    [[ -d $release_content ]] || { echo "missing Xbox release content folder: $release_content" >&2; exit 2; }
+    for asset in fonts tbo translations; do
+        if [[ -d $release_content/$asset ]]; then
+            mkdir -p "$app/$asset"
+            cp -a "$release_content/$asset/." "$app/$asset/"
+        else
+            echo "warning: Xbox release content has no $asset/ folder" >&2
+        fi
+    done
+    echo "Xbox v0.1.40 content staged from $release_content"
+fi
+
 "$tool" self --inspect --file "$app/eboot.bin" >/dev/null
 "$tool" self --inspect --file "$app/sce_module/libc.prx" >/dev/null
 printf 'eboot.bin: %s bytes; unimplemented native symbols: %s\n' \

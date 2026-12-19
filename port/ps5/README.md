@@ -6,6 +6,15 @@ path is SDL3 GPU over statically linked PS5 RADV/Vulkan, presentation uses
 VideoOut, controller input and rumble use `scePad`, and sound output uses
 `sceAudioOut`.
 
+## Xbox v0.1.40.0-R4 baseline
+
+The [release tag](https://github.com/YTReviveMe/DBZ-BT4-Tag-Team-Decomp-UWP/releases/tag/v0.1.40.0-R4)
+points to source commit `85d8c625e67708b82e59cf88b34fa73478d62fd6`,
+which is the common ancestor of this PS5 branch. Its gameplay source is already
+the port baseline; the Xbox `bt4.msix` itself is a Windows UWP x64 package and
+cannot run as a PS5 title. The native build imports only its portable data
+folders through `extract-release-assets.py`.
+
 ## Build
 
 Use the `dbz-ps5-native-build` Fedora Distrobox with Clang/LLVM, CMake, Ninja,
@@ -25,6 +34,19 @@ Set `BT4_PS5_GAME_DATA=/path/to/gamedata` to stage extracted files under
 verified and its 116,686 game files were extracted with the profile CRC table
 into the ignored `port/build/ps5/user-gamedata/` folder. The image and extracted
 game files are user-provided and must not be committed or redistributed.
+
+The Xbox `v0.1.40.0-R4` MSIX also carries portable content folders that are not
+part of the PS5 executable. Extract only those folders with
+`python3 port/ps5/extract-release-assets.py bt4.msix /path/to/bt4-r4-content`,
+then set `BT4_PS5_RELEASE_CONTENT=/path/to/bt4-r4-content` when building. The
+native package always stages the repository's `port/tbo/` and
+`port/translations/`, and merges the extracted `fonts/`, `tbo/`, and
+`translations/` folders when supplied. The extractor checks the release MSIX's
+SHA-256 before extracting. It supplies 118 `tbo/ui/` images; this checkout has
+24, so the extracted content fills the 94 missing images and also stages
+costume, audio, and bundled-mod data. The UWP executable, DLLs, and manifest
+are excluded. Copying assets does not enable PS5-disabled network services or
+the Lua mod runtime. Keep the extracted release assets local and out of Git.
 
 The native app folder is `port/build/ps5/PPSA99854`. Its current linker uses a fixed
 `ET_EXEC` base of `0x20000000` to retain the source port's 32-bit absolute
