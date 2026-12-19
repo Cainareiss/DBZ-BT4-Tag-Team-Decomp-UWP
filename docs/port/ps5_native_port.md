@@ -19,6 +19,8 @@ provided by the native runtime and public PS5 toolchain.
   converter emits the corresponding `ET_SCE_EXEC` SELF image.
 - Platform startup, writable settings storage and explicit native Vulkan-only
   rendering.
+- `sceCdSearchFile` resolves the boot-time disc identity lookup against the
+  extracted files under the configured game-data root.
 - Build-time disabling of online services whose desktop curl/WebRTC transport
   has no native Prospero implementation yet.
 
@@ -33,10 +35,12 @@ The user's English B14 Rev2 image is available locally and passed the profile
 SHA-1 checks. Its 116,686 extracted game files passed the matching size and
 CRC-32 table and are staged under the ignored
 `port/build/ps5/user-gamedata/`. The app folder was relinked with those files.
-The data and image remain local and are not committed. The SELF is structurally
-signed, but still contains 119 fail-fast stubs: 95 unresolved game-address
-functions, 3 CRI DVD services, and 21 other libc/HID/CRI functions. It is
-experimental and has not been launched on the PS5. The current official
+The data and image remain local and are not committed. The last recorded SELF
+is structurally signed and contains 119 fail-fast stubs: 95 unresolved
+game-address functions, 3 CRI DVD services, and 21 other libc/HID/CRI functions.
+The source now implements the boot-time `sceCdSearchFile` lookup, but the native
+title has not been rebuilt to refresh that count. It is experimental and has
+not been launched on the PS5. The current official
 upstream port documents Windows, Linux, and macOS targets; it does not supply
 these PS5 implementations.
 

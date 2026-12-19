@@ -231,6 +231,49 @@ int ADXF_Tell(void *h) {
     return ((PortFile *)h)->posSct;
 }
 
+/*
+ * The boot sequence calls sceCdSearchFile only to identify which Tenkaichi disc
+ * is present; it checks the return value and never reads the sceCdlFILE output.
+ * Resolve that lookup against the extracted disc tree used by the native port.
+ * PS2 paths commonly look like "cdrom0:\\SLUS_219.78;1"; the prefix and ISO
+ * version suffix are not part of the loose-file name.
+ */
+int sceCdSearchFile(void *file, char *name) {
+    const unsigned char *p;
+    const char *base;
+    char rel[128];
+    size_t n = 0;
+
+    (void)file;
+    if (name == NULL || *name == '\0') {
+        return 0;
+    }
+
+    base = name;
+    for (p = (const unsigned char *)name; *p != '\0'; ++p) {
+        if (*p == '/' || *p == '\\' || *p == ':') {
+            base = (const char *)p + 1;
+        }
+    }
+
+    memcpy(rel, "disc/", 5);
+    for (p = (const unsigned char *)base; *p != '\0' && *p != ';'; ++p) {
+        if (!(isalnum(*p) || *p == '_' || *p == '.' || *p == '-')) {
+            return 0;
+        }
+        if (n >= sizeof(rel) - 6) {
+            return 0;
+        }
+        rel[5 + n++] = (char)toupper(*p);
+    }
+    if (n == 0) {
+        return 0;
+    }
+    rel[5 + n] = '\0';
+
+    return Port_FileSize(rel) >= 0 ? 1 : 0;
+}
+
 /* CRI set-up and servicing: nothing to do without a drive or a second thread. */
 void ADXPS2_ExecVint(int mode) { (void)mode; }
 void ADXPS2_SetupDvdFs(void *param) { (void)param; }

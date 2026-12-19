@@ -29,9 +29,11 @@ game files are user-provided and must not be committed or redistributed.
 The native app folder is `port/build/ps5/PPSA99854`. Its current linker uses a fixed
 `ET_EXEC` base of `0x20000000` to retain the source port's 32-bit absolute
 pointers, then converts that to `ET_SCE_EXEC` before SELF signing. The current
-local build includes the verified game data, but still has 119 fail-fast stubs
-(95 game routines and 3 DVD services). It is experimental and has not been
-validated on the target console; do not treat it as a playable release.
+recorded local build includes the verified game data and has 119 fail-fast
+stubs (95 game routines and 3 DVD services). The source now implements the
+boot-time `sceCdSearchFile` lookup, but the title has not been rebuilt to update
+that count. It is experimental and has not been validated on the target
+console; do not treat it as a playable release.
 
 ## Current limits
 
