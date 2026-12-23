@@ -316,46 +316,64 @@ struct ZipEntry { mz_zip_archive_file_stat stat{}; std::string path; };
 
 void validate_texture_archive(const std::string &path) {
     SDL_PathInfo fi;
-    if(!SDL_GetPathInfo(path.c_str(),&fi)||fi.type!=SDL_PATHTYPE_FILE||fi.size!=3690378076ULL)
+    if(!SDL_GetPathInfo(path.c_str(),&fi)||fi.type!=SDL_PATHTYPE_FILE||fi.size!=kTexturePackage.bytes||
+       sha256_file(path)!=kTexturePackage.sha256)
         throw Stop{"TEXTURE_PACK_INVALID"};
     ZipReader reader(path);
     if(!reader.open)throw Stop{"TEXTURE_PACK_INVALID"};
     mz_uint count=mz_zip_reader_get_num_files(&reader.zip);
-    if(count!=24639)throw Stop{"TEXTURE_PACK_INVALID"};
-    mz_uint png=0,ini=0;Uint64 total=0;
+    if(count<BT4_TEXTURE_FILES||count>BT4_TEXTURE_FILES+1024)throw Stop{"TEXTURE_PACK_INVALID"};
+    mz_uint files=0,directories=0,dds=0;Uint64 total=0;
+    const std::string prefix=std::string(BT4_TEXTURE_ROOT)+"/";
     for(mz_uint i=0;i<count;i++) {
         mz_zip_archive_file_stat st{};
         if(mz_zip_reader_get_filename(&reader.zip,i,NULL,0)>sizeof(st.m_filename)-1||
-           !mz_zip_reader_file_stat(&reader.zip,i,&st)||!st.m_is_supported||st.m_is_encrypted||st.m_is_directory)
+           !mz_zip_reader_file_stat(&reader.zip,i,&st)||!st.m_is_supported||st.m_is_encrypted)
             throw Stop{"TEXTURE_PACK_INVALID"};
         std::string name=st.m_filename;
-        if(name.rfind("SLUS-21978/",0)!=0||!valid_zip_relative_path(name,false))
+        if(!valid_zip_relative_path(name,st.m_is_directory)||
+           (name!=BT4_TEXTURE_ROOT&&name.rfind(prefix,0)!=0))
             throw Stop{"TEXTURE_PACK_INVALID"};
+        if(st.m_is_directory){
+            if(st.m_uncomp_size!=0||++directories>1024)throw Stop{"TEXTURE_PACK_INVALID"};
+            continue;
+        }
+        ++files;
         size_t dot=name.find_last_of('.');
         std::string ext=dot==std::string::npos?"":name.substr(dot);
         for(char &c:ext)c=(char)tolower((unsigned char)c);
-        if(ext==".png")png++;
-        else if(ext==".ini")ini++;
+        if(ext==".dds")dds++;
         else throw Stop{"TEXTURE_PACK_INVALID"};
-        if(st.m_uncomp_size>50000000ULL||total>5000000000ULL-st.m_uncomp_size)
+        if(st.m_uncomp_size>50000000ULL||st.m_uncomp_size>BT4_TEXTURE_UNPACKED_BYTES||total>BT4_TEXTURE_UNPACKED_BYTES-st.m_uncomp_size)
             throw Stop{"TEXTURE_PACK_INVALID"};
         total+=st.m_uncomp_size;
     }
-    if(png!=24638||ini!=1||total!=3998269861ULL)throw Stop{"TEXTURE_PACK_INVALID"};
+    if(files!=BT4_TEXTURE_FILES||dds!=BT4_TEXTURE_FILES||total!=BT4_TEXTURE_UNPACKED_BYTES)throw Stop{"TEXTURE_PACK_INVALID"};
+}
+
+void retire_legacy_texture_pack(const std::string &root) {
+    const std::string path=root+"textures/"+BT4_TEXTURE_LEGACY_ARCHIVE;
+    SDL_PathInfo info;
+    if(!SDL_GetPathInfo(path.c_str(),&info)||info.type!=SDL_PATHTYPE_FILE||info.size!=BT4_TEXTURE_LEGACY_BYTES)return;
+    // Never remove a customized ZIP just because it has the old pack's name.
+    if(sha256_file(path)!=BT4_TEXTURE_LEGACY_SHA256)return;
+    if(SDL_RemovePath(path.c_str()))say("@note Superseded HD pack removed after verifying the new installation");
 }
 
 void install_texture_pack(const std::string &root,std::string source) {
     step("Texture pack");
-    if(source=="@download")source=download_optional(root,false);
+    bool downloaded=source=="@download";
+    if(downloaded)source=download_optional(root,false);
     say("@activity texture-copy");
     validate_texture_archive(source);
-    const std::string relative="dbz bt4 HD v1.07.zip";
+    const std::string relative=kTexturePackage.name;
     const std::string destination=root+"textures/"+relative;
     SDL_PathInfo sourceInfo,destInfo;
     if(!SDL_GetPathInfo(source.c_str(),&sourceInfo)||sourceInfo.type!=SDL_PATHTYPE_FILE)
         throw Stop{"TEXTURE_PACK_INVALID"};
     if(normalized_path(source)==normalized_path(destination)) {
         say("@progress "+std::to_string(sourceInfo.size)+" "+std::to_string(sourceInfo.size)+" 1 1");
+        retire_legacy_texture_pack(root);
         say("@ok HD texture pack is already in textures");
         return;
     }
@@ -366,13 +384,28 @@ void install_texture_pack(const std::string &root,std::string source) {
         try {
             validate_texture_archive(destination);
             say("@progress "+std::to_string(sourceInfo.size)+" "+std::to_string(sourceInfo.size)+" 1 1");
-            say("@skip DBZ BT4 HD v1.07 is already installed");
+            retire_legacy_texture_pack(root);
+            say("@skip BT4 HD v1.0 Light is already installed");
+            if(downloaded)SDL_RemovePath(source.c_str());
             return;
         } catch(const Stop &) {
             // The destination has the expected size but is damaged; replace it from the validated source.
         }
     }
     ensure_directories(root+"textures");
+    if(downloaded){
+        /* Cache and textures share an install root. Move the verified archive
+           atomically to avoid needing another 2.54 GB of free space. */
+        std::string previous;
+        try{
+            if(destinationExists){previous=unique_backup_path(root,"textures/"+relative,"texture-pack-v1.0-light-originals");
+                if(!SDL_RenamePath(destination.c_str(),previous.c_str()))throw Stop{"Could not preserve the existing HD pack."};}
+            if(!SDL_RenamePath(source.c_str(),destination.c_str()))throw Stop{"Could not finish installing the texture pack. Check available disk space."};
+        }catch(...){if(!previous.empty())SDL_RenamePath(previous.c_str(),destination.c_str());throw;}
+        say("@progress "+std::to_string(sourceInfo.size)+" "+std::to_string(sourceInfo.size)+" 1 1");
+        retire_legacy_texture_pack(root);
+        say("@ok BT4 HD v1.0 Light installed");return;
+    }
     const std::string temp=destination+".part";
     SDL_IOStream *in=SDL_IOFromFile(source.c_str(),"rb");
     SDL_IOStream *out=SDL_IOFromFile(temp.c_str(),"wb");
@@ -396,7 +429,7 @@ void install_texture_pack(const std::string &root,std::string source) {
     if(!ioOk||!closeIn||!closeOut){SDL_RemovePath(temp.c_str());throw Stop{"Could not copy the HD texture pack. Check available disk space."};}
     std::string backup;
     if(destinationExists) {
-        backup=unique_backup_path(root,relative,"texture-pack-v1.07-originals");
+        backup=unique_backup_path(root,relative,"texture-pack-v1.0-light-originals");
         if(!SDL_RenamePath(destination.c_str(),backup.c_str())){SDL_RemovePath(temp.c_str());throw Stop{"Could not preserve the existing texture pack before replacing it."};}
     }
     if(!SDL_RenamePath(temp.c_str(),destination.c_str())) {
@@ -405,7 +438,8 @@ void install_texture_pack(const std::string &root,std::string source) {
         throw Stop{"Could not finish installing the texture pack. Check available disk space."};
     }
     say("@progress "+std::to_string(sourceInfo.size)+" "+std::to_string(sourceInfo.size)+" 1 1");
-    say("@ok DBZ BT4 HD v1.07 copied to textures");
+    retire_legacy_texture_pack(root);
+    say("@ok BT4 HD v1.0 Light copied to textures");
 }
 
 bool bytes_match_file(const std::string &path,const void *data,size_t size) {
@@ -812,8 +846,12 @@ void step_tables(const std::string &root) {
     say("@ok Native table matches the selected disc profile");
 }
 
-void step_test(const std::string &root) {
-    std::string exe = root + kGame, saves = root + "gamedata/.selftest";
+void step_test(const std::string &root, const std::string &testSaves = "") {
+    std::string exe = root + kGame, saves = testSaves.empty() ? root + "gamedata/.selftest" : testSaves;
+    size_t oldCrashSize=0;
+    char *oldCrash=(char *)SDL_LoadFile((root+"bt3_crash.txt").c_str(),&oldCrashSize);
+    std::string previousCrash=oldCrash?std::string(oldCrash,oldCrashSize):"";
+    SDL_free(oldCrash);
     const char *args[2] = {exe.c_str(), NULL};
     step("Self-test");
     say("@note the game's demo fight, no window");
@@ -871,7 +909,7 @@ void step_test(const std::string &root) {
         size_t n = 0;
         char *crash = (char *)SDL_LoadFile((root + "bt3_crash.txt").c_str(), &n);
         if (crash != NULL) {
-            text += "[setup] bt3_crash.txt:\n" + std::string(crash, n);
+            if(std::string(crash,n)!=previousCrash)text += "[setup] bt3_crash.txt:\n" + std::string(crash, n);
             SDL_free(crash);
         }
     }
@@ -980,13 +1018,15 @@ void step_eu(const std::string &root, const std::string &path) {
 
 #include "private_packages.inc"
 #include "language_install.inc"
+#include "../include/bt4_version.h"
+#include "compact_install.inc"
 
 std::string download_optional(const std::string &root,bool portuguese){
     const std::string folder=root+"tbo/setup/cache/";
     ensure_directories(folder);
-    const std::string name=portuguese?kPortuguesePackage.name:"dbz bt4 HD v1.07.zip",path=folder+name;
-    const char *digest=portuguese?kPortuguesePackage.sha256:"f129248fcd0d508a5e901e6901109726fd2b38e1d57812b9f8ba743aafdd4129";
-    const Uint64 bytes=portuguese?kPortuguesePackage.bytes:3690378076ULL;
+    const std::string name=portuguese?kPortuguesePackage.name:kTexturePackage.name,path=folder+name;
+    const char *digest=portuguese?kPortuguesePackage.sha256:kTexturePackage.sha256;
+    const Uint64 bytes=portuguese?kPortuguesePackage.bytes:kTexturePackage.bytes;
     SDL_PathInfo info;
     if(SDL_GetPathInfo(path.c_str(),&info)&&info.size==bytes&&sha256_file(path)==digest)return path;
     say("@activity download");say("@package 0");
@@ -997,8 +1037,10 @@ std::string download_optional(const std::string &root,bool portuguese){
         if(!output)throw Stop{"Could not create the texture download. Check free disk space."};
         try{
             for(int part=1;part<=2;++part){
-                check_cancel();const std::string partName=std::string("BT4-HD-v1.07.zip.00")+std::to_string(part),piece=folder+partName;
-                download_public_asset(root,kTextureRelease,partName,piece,part==1?1850000000ULL:1840378076ULL,(part-1)*27,part==1?27:28);
+                check_cancel();const LanguagePackage &pieceInfo=kTexturePieces[part-1];
+                const std::string piece=folder+pieceInfo.name;
+                download_public_asset(root,kTextureRelease,pieceInfo.name,piece,pieceInfo.bytes,(part-1)*27,part==1?27:28);
+                if(sha256_file(piece)!=pieceInfo.sha256){SDL_RemovePath(piece.c_str());throw Stop{"LANGUAGE_VERIFY_FAILED"};}
                 SDL_IOStream *input=SDL_IOFromFile(piece.c_str(),"rb");if(!input)throw Stop{"LANGUAGE_DOWNLOAD_INCOMPLETE"};
                 std::vector<Uint8> buffer(1024*1024);Sint64 remaining=SDL_GetIOSize(input);
                 try{while(remaining>0){check_cancel();size_t n=(size_t)std::min<Sint64>(remaining,buffer.size());
@@ -1031,7 +1073,8 @@ bool installed_language(const std::string &root,bool english){
 }
 void work(std::string root, std::string path, std::string eu, std::string texturePack, std::string ptbrPack) {
     try {
-        sStep=0;sSteps=(path.empty()?0:4)+((sInstallMask==3||!ptbrPack.empty())?2:0)+(!texturePack.empty()?1:0)+(!ptbrPack.empty()?1:0);
+        const bool useCompact=path.empty()&&!Native_Installed(root)&&sInstallMask<=1&&ptbrPack.empty();
+        sStep=0;sSteps=(useCompact?2:path.empty()?0:4)+((sInstallMask==3||!ptbrPack.empty())?2:0)+(!texturePack.empty()?1:0)+(!ptbrPack.empty()?1:0);
         if(!path.empty()){
             Iso iso;step_disc(iso,path);check_cancel();
             if(sInstallMask==0)sInstallMask=sEnglish?2:1;
@@ -1040,7 +1083,8 @@ void work(std::string root, std::string path, std::string eu, std::string textur
             select_data_root(root);step_data(iso,root);check_cancel();step_tables(root);check_cancel();step_test(root);
             const char *profile=sEnglish?"BT4 B14 Rev2 ENG; SLUS_219.78; native profile 7\n":"BT4 B14 Rev2 LATINO; SLUS_219.78; native profile 7\n";
             if(!SDL_SaveFile((sDataRoot+".installed-bt4-b14rev2").c_str(),profile,strlen(profile)))throw Stop{"INSTALL_STATE_FAILED"};
-        }else if(!Native_Installed(root))throw Stop{"ISO_REQUIRED"};
+        }else if(useCompact){sInstallMask=1;compact_install(root);}
+        else if(!Native_Installed(root))throw Stop{"ISO_REQUIRED"};
         bool base=base_english(root);
         if(sInstallMask==3||!ptbrPack.empty()){
             const bool targetEnglish=sInstallMask==3?!base:true;
@@ -1052,7 +1096,7 @@ void work(std::string root, std::string path, std::string eu, std::string textur
         }else if(!installed_language(root,sInstallMask==2))throw Stop{"ISO_REQUIRED"};
         if(!texturePack.empty())install_texture_pack(root,texturePack);
         if(!ptbrPack.empty())install_ptbr_pack(root,ptbrPack);
-        if(texturePack=="@download")SDL_RemovePath((root+"tbo/setup/cache/dbz bt4 HD v1.07.zip").c_str());
+        if(texturePack=="@download")SDL_RemovePath((root+"tbo/setup/cache/"+kTexturePackage.name).c_str());
         if(ptbrPack=="@download")SDL_RemovePath((root+"tbo/setup/cache/"+kPortuguesePackage.name).c_str());
         say("@activity finalize");
         SDL_CreateDirectory((root+"tbo").c_str());
@@ -1074,6 +1118,24 @@ void work(std::string root, std::string path, std::string eu, std::string textur
     sRunning=false;
 }
 
+void texture_work(std::string root) {
+    try {
+        sStep=0;sSteps=1;
+        // Use a verified installed archive directly; do not download it again.
+        const std::string installed=root+"textures/"+BT4_TEXTURE_ARCHIVE;
+        bool valid=false;
+        try{validate_texture_archive(installed);valid=true;}catch(const Stop &){}
+        install_texture_pack(root,valid?installed:"@download");
+        say("@done "+root+kGame);
+    }catch(const Stop &e){
+        ensure_directories(root+"tbo/setup");
+        SDL_SaveFile((root+"tbo/setup/install.log").c_str(),e.why.data(),e.why.size());
+        std::string why=e.why;for(size_t i=0;(i=why.find('\n',i))!=std::string::npos;)why.replace(i,1,"\\n");
+        say("@fail");say("@stopped "+why);
+    }catch(...){say("@fail");say("@stopped INSTALL_FAILED");}
+    sRunning=false;
+}
+
 } // namespace
 
 void Native_Start(const std::string &root, const std::string &iso, const std::string &eu,int mask,
@@ -1085,6 +1147,13 @@ void Native_Start(const std::string &root, const std::string &iso, const std::st
     sCancel = false;
     sRunning = true;
     sThread = std::thread(work, root, iso, eu, texturePack, ptbrPack);
+}
+
+void Native_StartTextures(const std::string &root) {
+    if(sThread.joinable())sThread.join();
+    {std::lock_guard<std::mutex> lock(sLock);sLines.clear();}
+    sCancel=false;sRunning=true;
+    sThread=std::thread(texture_work,root);
 }
 
 bool Native_Poll(std::string &line) {

@@ -7,63 +7,26 @@
 // What a fight is comes from port/src/fight_panels.c (read on the game's thread, once per blank); this file only
 // draws, on the render thread, into ImGui's background list (ui.cpp: bars_draw). The portraits are read from their
 // files here (portrait_rgba) and kept as textures: colour, grey and a white silhouette stacked in one.
-#include <ctype.h>
-#include <float.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string>
 #include <SDL3/SDL.h>
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "fight_panels.h"
+#include "bt4_eye_anchors.h"
+extern "C" uint8_t *Port_BankLoad(const char *path, long *size);
 
 extern "C" int Port_HudSwap(void);                         // gs/net.c: the HUD's sides are swapped on this copy
 SDL_GPUTexture *Ui_Texture(uint8_t *pix, uint32_t w, uint32_t h); // ui.cpp (takes pix)
 void Ui_TextureFree(SDL_GPUTexture *tex);
-ImFont *Ui_FontName(void);  // ui.cpp: the name's face, chosen in the settings from the game's fonts (fonts.tsv)
-ImFont *Ui_FontForm(void);  // the form's
-ImFont *Ui_FontBold(void);  // the first of the game's fonts, where one of those two cannot be had
 
 #define ART_W 256
 #define ART_H 512
 static const float kPi = 3.14159265f;
-
-// The characters' names by id, in English (the order of the character table).
-static const char *const kCharaNames[] = {
-    "Goku (Early)", "Goku (Med)", "Goku (Med) Super Saiyan", "Goku (End)", "Goku (End) Super Saiyan", "Goku (End) Super Saiyan 2",
-    "Goku (End) Super Saiyan 3", "Goku (GT)", "Goku (GT) Super Saiyan", "Goku (GT) Super Saiyan 3", "Goku (GT) Super Saiyan 4", "Kid Goku",
-    "Great Ape", "Kid Gohan", "Teen Gohan", "Teen Gohan Super Saiyan", "Teen Gohan Super Saiyan 2", "Gohan",
-    "Gohan Super Saiyan", "Gohan Super Saiyan 2", "Great Saiyaman", "Ultimate Gohan", "Piccolo (Early)", "Piccolo (End)",
-    "Nail", "Krillin", "Yamcha", "Tien", "Chiaotzu", "Vegeta (Scouter)",
-    "Vegeta (Scouter) Great Ape", "Vegeta", "Vegeta Super Saiyan", "Super Vegeta", "Vegeta (2nd Form)", "Vegeta (2nd Form) Super Saiyan",
-    "Vegeta (2nd Form) Super Saiyan 2", "Majin Vegeta", "Vegeta (2nd Form) Super Saiyan 4", "Trunks (Sword)", "Trunks (Sword) Super Saiyan", "Trunks",
-    "Trunks Super Saiyan", "Super Trunks", "Kid Trunks", "Kid Trunks Super Saiyan", "Goten", "Goten Super Saiyan",
-    "Gotenks", "Gotenks Super Saiyan", "Gotenks Super Saiyan 3", "Vegito", "Super Vegito", "Super Gogeta",
-    "Gogeta Super Saiyan 4", "Mr Satan", "Videl", "Great Saiyaman 2", "Supreme Kai", "Kibito Kai",
-    "Yajirobe", "Paikuhan", "Tapion", "Pan", "Uub", "Majuub",
-    "Master Roshi", "Master Roshi Full Power", "Grandpa Gohan", "Namu", "Hatchan", "King Vegeta",
-    "King Vegeta Great Ape", "Bardock", "Bardock Great Ape", "Celipa", "Celipa Great Ape", "Raditz",
-    "Raditz Great Ape", "Saibamen", "Nappa", "Nappa Great Ape", "Zarbon", "Zarbon Transformed",
-    "Dodoria", "Cui", "Ginyu", "Recoome", "Burter", "Jeice",
-    "Guldo", "Frieza 1st Form", "Frieza 2nd Form", "Frieza 3rd Form", "Frieza Final Form", "Frieza 100% Power",
-    "Mecha Frieza", "King Cold", "Appule", "Frieza Soldier", "Android 16", "Android 17",
-    "Android 18", "Android 19", "Android 2", "Cell 1st Form", "Cell 2nd Form", "Perfect Cell",
-    "Super Perfect Cell", "Cell Jr", "Babidi", "Dabura", "Majin Buu", "Evil Buu",
-    "Super Buu", "Super Buu Gotenks Absorbed", "Super Buu Gohan Absorbed", "Kid Buu", "Garlic Jr", "Super Garlic Jr",
-    "Wheelo", "Turles", "Turles Great Ape", "Slug", "Slug Giant", "Sauza",
-    "Cooler", "Cooler Final Form", "Metal Cooler", "Android 13", "Android 13 Fusion", "Broly",
-    "Broly Super Saiyan", "Broly Legendary Super Saiyan", "Zangya", "Bojack", "Bojack 100% Power", "Janemba",
-    "Super Janemba", "Hildegarn", "Baby Vegeta", "Super Baby 1", "Super Baby 2", "Super Baby Great Ape",
-    "Super 17", "Nuova Shenron", "Shin Shenron", "Omega Shenron", "Taopaipai", "Cyborg Tao",
-    "General Blue", "Akuman", "Pilaf Machine", "Pilaf Machine Fusion", "Tambourine", "Demon King Piccolo",
-    "Arale", "Chichi", "Spopovich", "Future Gohan", "Future Gohan Super Saiyan",
-};
-
-static const char *chara_name(int chara) {
-    return chara >= 0 && chara < (int)(sizeof(kCharaNames) / sizeof(kCharaNames[0])) ? kCharaNames[chara] : NULL;
-}
 
 // ---------------------------------------------------------------------------------------------------- portrait files
 // A large portrait file: byte-pair packed (the game's sys/bpe.c), a texture file with one 256 x 512 picture of 256
@@ -185,21 +148,28 @@ static int csm1(int i) {
 }
 
 // The portrait file at path as RGBA (256 x 512 x 4 bytes, the PS2's alpha doubled). 1 = read.
-static int portrait_rgba(const char *path, uint8_t *rgba) {
+static int portrait_rgba(const char *path, uint8_t *rgba, uint32_t *signature = NULL) {
     FILE *fp = fopen(path, "rb");
-    if (fp == NULL) {
-        return 0;
-    }
-    fseek(fp, 0, SEEK_END);
-    long len = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
-    uint8_t *pk = len > 0 ? (uint8_t *)malloc((size_t)len) : NULL;
-    if (pk == NULL || fread(pk, 1, (size_t)len, fp) != (size_t)len) {
-        free(pk);
+    long len = 0;
+    uint8_t *pk;
+    if (fp != NULL) {
+        fseek(fp, 0, SEEK_END);
+        len = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        pk = len > 0 ? (uint8_t *)malloc((size_t)len) : NULL;
+        if (pk != NULL && fread(pk, 1, (size_t)len, fp) != (size_t)len) {
+            free(pk);
+            pk = NULL;
+        }
         fclose(fp);
+    } else {
+        pk = Port_BankLoad(path, &len);
+    }
+    if (pk == NULL || len <= 0) {
+        free(pk);
         return 0;
     }
-    fclose(fp);
+    if(signature)*signature=SDL_crc32(0,pk,(size_t)len);
     uint32_t size = 0, f[2];
     uint8_t *raw = bpe_decode(pk, len, &size);
     free(pk);
@@ -235,9 +205,48 @@ static int portrait_rgba(const char *path, uint8_t *rgba) {
     return ok;
 }
 
+extern "C" int Port_ProfilePortraitPath(int chara,char *out,int capacity);
+extern "C" int Port_ProfileRosterPortrait(int chara,unsigned char *rgba) {
+    char path[FP_PATH];
+    return Port_ProfilePortraitPath(chara,path,sizeof(path))&&portrait_rgba(path,rgba);
+}
+extern "C" int Port_CachedFighterName(int,char *,int);
+extern "C" int Port_GameProfileLanguage(void);
+extern "C" int Port_TrLine(const char *,char *,int);
+extern "C" int Port_ProfileRosterName(int chara,char *name,int capacity) {
+    char path[FP_PATH];
+    if(!Port_ProfilePortraitPath(chara,path,sizeof(path)))return 0;
+    if(!Port_CachedFighterName(chara,name,capacity)||!name[0])return 0;
+    if(Port_GameProfileLanguage()!=2)return 1;
+    char translated[80];
+    if(Port_TrLine(name,translated,sizeof(translated))){
+        SDL_strlcpy(name,translated,capacity);
+        return 1;
+    }
+    static const char *const terms[][2]={
+        {"(Early)","(Início)"},{"(Mid)","(Meio)"},{"(End)","(Fim)"},{"(Teen)","(Jovem)"},{"(Kid)","(Criança)"},
+        {"(Youth)","(Jovem)"},{"(Future)","(Futuro)"},{"(Sword)","(Espada)"},{"(Melee)","(Corpo a corpo)"},
+        {"Super Saiyan","Super Saiyajin"},{"Great Ape","Oozaru"},{"Golden Frieza","Freeza Dourado"},
+        {"Ultimate Gohan","Gohan Supremo"},{"Perfect Cell","Cell Perfeito"},{"Great Saiyaman","Grande Saiyaman"},
+        {"Frieza","Freeza"},{"(1st Form)","(1ª Forma)"},{"(2nd Form)","(2ª Forma)"},{"(3rd Form)","(3ª Forma)"},
+        {"First Form","Primeira Forma"},{"Second Form","Segunda Forma"},{"Third Form","Terceira Forma"},
+        {"Final Form","Forma Final"},{"Full Power","Poder Máximo"},{"Ultra Instinct","Instinto Superior"},
+        {"Legendary","Lendário"},{"Corrupted","Corrompido"},{"Evil","Maligno"},{"Android","Androide"},
+        {"Fused Zamasu","Zamasu Fundido"},{"Super Hero","Super-Herói"},{"Hero","Herói"},{"Namekian","Namekuseijin"}
+    };
+    std::string display=name;
+    for(const auto &term:terms){
+        const auto position=display.find(term[0]);
+        if(position!=std::string::npos)display.replace(position,strlen(term[0]),term[1]);
+    }
+    SDL_strlcpy(name,display.c_str(),capacity);
+    return 1;
+}
+
 // ---------------------------------------------------------------------------------------------------- portraits
 struct Art {
     char path[FP_PATH];
+    uint32_t signature;
     SDL_GPUTexture *tex;
     bool ok;
     float hx, hy, hs;   // the head's square in the portrait (pixels)
@@ -357,7 +366,7 @@ static const short kFace[][2] = {
     {115,165}, {130,175}, {130,160}, {110,170}, {110,160}, {130,165}, {120,160}, {110,170}, {133,118}, {128,140},
     {128,151},
 };
-static short sFaceOwn[sizeof(kFace) / sizeof(kFace[0])][2];
+static short sFaceOwn[256][2];
 static bool sFaceRead;
 
 static void faces_read(void) {
@@ -369,7 +378,7 @@ static void faces_read(void) {
     char line[128];
     int c, x, y, n = 0;
     while (fgets(line, sizeof(line), fp) != NULL) {
-        if (sscanf(line, "%d %d %d", &c, &x, &y) == 3 && c >= 0 && c < (int)(sizeof(kFace) / sizeof(kFace[0]))) {
+        if (sscanf(line, "%d %d %d", &c, &x, &y) == 3 && c >= 0 && c < 256 && x>=0 && x<ART_W && y>=0 && y<ART_H) {
             sFaceOwn[c][0] = (short)x;
             sFaceOwn[c][1] = (short)y;
             n++;
@@ -384,13 +393,26 @@ static void face_point(const Art *art, int chara, int costume, float *x, float *
     if (!sFaceRead) {
         faces_read();
     }
+    if(chara>=0&&chara<256&&(sFaceOwn[chara][0]||sFaceOwn[chara][1])){
+        *x=sFaceOwn[chara][0];*y=sFaceOwn[chara][1];return;
+    }
+    if(chara>=0&&chara<250&&art->signature==kBt4Eyes[chara].crc&&art->signature){
+        *x=kBt4Eyes[chara].x;*y=kBt4Eyes[chara].y;return;
+    }
     if (costume < 8 && chara >= 0 && chara < (int)(sizeof(kFace) / sizeof(kFace[0]))) {
         if (sFaceOwn[chara][0] != 0 || sFaceOwn[chara][1] != 0) {
             *x = sFaceOwn[chara][0];
             *y = sFaceOwn[chara][1];
-        } else {
+        } else if([&](){
+            const char *name=art->path;
+            for(const char *p=name;*p;++p)if(*p=='/'||*p=='\\')name=p+1;
+            char *end=NULL;long id=strtol(name,&end,10);
+            return end!=name && !strcmp(end,".bin") && id==0x2F8+chara;
+        }()) {
             *x = kFace[chara][0];
             *y = kFace[chara][1];
+        } else {
+            *x=art->fx;*y=art->fy;
         }
         return;
     }
@@ -410,6 +432,35 @@ static void face_of(const uint8_t *px, Art *a) {
     xb = xb > ART_W ? ART_W : xb;
     a->fx = a->hx + a->hs * 0.5f;
     a->fy = a->hy + a->hs * 0.45f;
+    /* A raised fist may be the first skin in a BT4 portrait. Consider complete
+       connected regions in the upper body and prefer the central head region,
+       rather than anchoring the HUD to the first exposed hand. */
+    {
+        int limit=(top<0?0:top)+240;limit=limit>ART_H?ART_H:limit;
+        uint8_t *seen=(uint8_t *)calloc((size_t)ART_W*limit,1);
+        int *queue=(int *)malloc((size_t)ART_W*limit*sizeof(int));
+        float best=0.0f,bx=a->fx,by=a->fy;
+        if(seen&&queue)for(int y=0;y<limit;++y)for(int x=0;x<ART_W;++x){
+            int at=y*ART_W+x;if(seen[at]||!skin(px+at*4))continue;
+            int begin=0,end=1,minY=y;queue[0]=at;seen[at]=1;
+            while(begin<end){int q=queue[begin++],qx=q%ART_W,qy=q/ART_W;
+                const int next[4]={qx? q-1:-1,qx+1<ART_W?q+1:-1,qy?q-ART_W:-1,qy+1<limit?q+ART_W:-1};
+                for(int k=0;k<4;++k)if(next[k]>=0&&!seen[next[k]]&&skin(px+next[k]*4)){
+                    seen[next[k]]=1;queue[end++]=next[k];if(next[k]/ART_W<minY)minY=next[k]/ART_W;
+                }
+            }
+            if(end<100)continue;
+            float sx=0.0f;int n=0;
+            for(int k=0;k<end;++k)if(queue[k]/ART_W<minY+55){sx+=queue[k]%ART_W;++n;}
+            if(n<80)continue;
+            float cx=sx/n,central=fabsf(cx-ART_W*0.5f)/64.0f;
+            float score=(float)n/((1.0f+central)*(1.0f+central));
+            if(minY>(top<0?0:top)+170)score*=0.25f;
+            if(score>best){best=score;bx=cx;by=(float)minY+28.0f;}
+        }
+        free(seen);free(queue);
+        if(best>0.0f){a->fx=bx;a->fy=by;return;}
+    }
     for (int y = top < 0 ? 0 : top; y < top + 260 && y < ART_H && first < 0; y++) {
         int n = 0;
         for (int x = xa; x < xb; x++) {
@@ -468,13 +519,19 @@ static Art *art_get(const char *path, double now) {
     snprintf(slot->path, sizeof(slot->path), "%s", path);
     slot->used = now;
     uint8_t *pix = (uint8_t *)malloc((size_t)ART_W * ART_H * 4 * 3);
-    if (pix == NULL || !portrait_rgba(path, pix)) {
+    if (pix == NULL || !portrait_rgba(path, pix, &slot->signature)) {
         free(pix);
         fprintf(stderr, "bt3: fight panels: no portrait in %s\n", path);
         return NULL;
     }
     head_of(pix, &slot->hx, &slot->hy, &slot->hs);
     face_of(pix, slot);
+    if(getenv("BT4_RENDER_TEST")&&getenv("BT4_PORTRAIT_DUMP")){
+        char output[2048];SDL_snprintf(output,sizeof(output),"%s/portrait-%02d.png",getenv("BT4_PORTRAIT_DUMP"),(int)(slot-sArt));
+        SDL_Surface *surface=SDL_CreateSurfaceFrom(ART_W,ART_H,SDL_PIXELFORMAT_RGBA32,pix,ART_W*4);
+        if(surface){SDL_SavePNG(surface,output);SDL_DestroySurface(surface);}
+        fprintf(stderr,"portrait crop: %s face=%.1f,%.1f head=%.1f,%.1f,%.1f dump=%s\n",path,slot->fx,slot->fy,slot->hx,slot->hy,slot->hs,output);
+    }
     slot->theme = theme_of(pix);
     uint8_t *grey = pix + ART_W * ART_H * 4, *sil = grey + ART_W * ART_H * 4;
     for (int i = 0; i < ART_W * ART_H; i++) {
@@ -505,124 +562,6 @@ static ImU32 Cv(ImVec4 c, float k, int a = 255) { // a colour times k
 static ImU32 Cmix(ImVec4 c, ImVec4 d, float t, int a = 255) {
     return C((int)((c.x + (d.x - c.x) * t) * 255), (int)((c.y + (d.y - c.y) * t) * 255), (int)((c.z + (d.z - c.z) * t) * 255), a);
 }
-
-static ImFont *face(ImFont *f) {
-    f = f != NULL ? f : Ui_FontBold();
-    return f != NULL ? f : ImGui::GetFont();
-}
-
-// Text with an outline all round and its fill shaded from top to bottom.
-static void text_fx(ImDrawList *dl, ImFont *f, float size, ImVec2 p, const char *t, ImU32 top, ImU32 bot, ImU32 line, float th,
-                    float alpha = 1.0f) {
-    if (size < 1.0f) {
-        return;
-    }
-    if (th > 0.0f) {
-        int n = th > 2.5f ? 16 : 8;
-        for (int i = 0; i < n; i++) {
-            float a = i * 2.0f * kPi / n;
-            dl->AddText(f, size, ImVec2(p.x + cosf(a) * th, p.y + sinf(a) * th), line, t);
-        }
-    }
-    int v0 = dl->VtxBuffer.Size;
-    dl->AddText(f, size, p, C(255, 255, 255, (int)(255 * alpha)), t);
-    ImVec2 sz = f->CalcTextSizeA(size, FLT_MAX, 0.0f, t);
-    ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, ImVec2(p.x, p.y + sz.y * 0.2f),
-                                                  ImVec2(p.x, p.y + sz.y * 0.85f), top, bot);
-}
-
-// The visible box of a string at `size` (from the glyphs, not the line height): offset from the pen and extent.
-static void ink_box(ImFont *f, float size, const char *t, float *ox, float *oy, float *w, float *h) {
-    ImFontBaked *bk = f->GetFontBaked(size);
-    float x = 0.0f, minx = FLT_MAX, maxx = -FLT_MAX, miny = FLT_MAX, maxy = -FLT_MAX;
-    for (const char *s = t; *s != '\0';) {
-        unsigned int c = 0;
-        s += ImTextCharFromUtf8(&c, s, NULL);
-        ImFontGlyph *g = bk->FindGlyph((ImWchar)c);
-        if (g == NULL) {
-            continue;
-        }
-        if (g->Visible) {
-            minx = fminf(minx, x + g->X0);
-            maxx = fmaxf(maxx, x + g->X1);
-            miny = fminf(miny, g->Y0);
-            maxy = fmaxf(maxy, g->Y1);
-        }
-        x += g->AdvanceX;
-    }
-    if (maxx < minx) {
-        *ox = *oy = *w = *h = 0.0f;
-        return;
-    }
-    *ox = minx;
-    *oy = miny;
-    *w = maxx - minx;
-    *h = maxy - miny;
-}
-
-// A string whose ink is centred on c.
-static void text_centre(ImDrawList *dl, ImFont *f, float size, ImVec2 c, const char *t, ImU32 top, ImU32 bot, ImU32 line, float th,
-                        float alpha = 1.0f) {
-    float ox, oy, w, h;
-    ink_box(f, size, t, &ox, &oy, &w, &h);
-    text_fx(dl, f, size, ImVec2(c.x - ox - w * 0.5f, c.y - oy - h * 0.5f), t, top, bot, line, th, alpha);
-}
-
-// The size at which the ink of t is at most w wide and h high.
-static float fit_size(ImFont *f, const char *t, float w, float h) {
-    float ox, oy, iw, ih;
-    ink_box(f, 100.0f, t, &ox, &oy, &iw, &ih);
-    if (iw <= 0.0f || ih <= 0.0f) {
-        return h;
-    }
-    return fminf(100.0f * w / iw, 100.0f * h / ih);
-}
-
-// "Goku (End) Super Saiyan" -> "GOKU" and "SUPER SAIYAN"; "Frieza Final Form" -> "FRIEZA", "FINAL FORM".
-static void split_name(const char *full, char *main, size_t mcap, char *sub, size_t scap) {
-    static const char *const kForms[] = {" Legendary Super Saiyan", " Super Saiyan", " Great Ape", " Transformed", " Fusion",
-                                         " Final Form", " 1st Form", " 2nd Form", " 3rd Form", " 100% Power", " Giant",
-                                         " Gotenks Absorbed", " Gohan Absorbed"};
-    const char *cut = NULL, *rest = NULL;
-    char paren[64] = "";
-    const char *p = strstr(full, " (");
-    if (p != NULL) {
-        const char *q = strchr(p, ')');
-        cut = p;
-        if (q != NULL) {
-            snprintf(paren, sizeof(paren), "%.*s", (int)(q - p - 2), p + 2);
-            rest = q + 1;
-            while (*rest == ' ') {
-                rest++;
-            }
-        }
-    } else {
-        for (const char *k : kForms) {
-            const char *f = strstr(full, k);
-            if (f != NULL && f > full && (cut == NULL || f < cut)) {
-                cut = f;
-            }
-        }
-        if (cut != NULL) {
-            rest = cut + 1;
-        }
-    }
-    size_t n = cut != NULL ? (size_t)(cut - full) : strlen(full);
-    if (n >= mcap) {
-        n = mcap - 1;
-    }
-    for (size_t i = 0; i < n; i++) {
-        main[i] = full[i]; // (as written, as the game shows names)
-    }
-    main[n] = '\0';
-    const char *s = rest != NULL && rest[0] != '\0' ? rest : paren;
-    size_t i = 0;
-    for (; s[i] != '\0' && i + 1 < scap; i++) {
-        sub[i] = s[i]; // (as written: the brush face reads better in mixed case)
-    }
-    sub[i] = '\0';
-}
-
 
 // ---------------------------------------------------------------------------------------------------- one panel
 struct Anim {
@@ -711,111 +650,6 @@ static void background(ImDrawList *dl, const Panel &p, ImVec4 th, ImVec2 focus, 
 // Text as the game draws its stylized names (gs/menu_text.c, the stage names' style from the disc): pale yellow at
 // the top of the capitals to orange red at the baseline, a dark outline a seventh of the capitals' height, and a
 // soft drop shadow down and to the right. c: where the ink's middle goes.
-static void game_text(ImDrawList *dl, ImFont *f, float size, ImVec2 c, const char *t, float alpha) {
-    float ox, oy, w, h;
-    ink_box(f, size, t, &ox, &oy, &w, &h);
-    if (h <= 0.0f) {
-        return;
-    }
-    ImVec2 pen(c.x - ox - w * 0.5f, c.y - oy - h * 0.5f);
-    float border = fmaxf(1.0f, h / 7.0f);
-    ImVec2 sh(h * 0.19f, h * 0.14f);
-    int A = (int)(255 * alpha);
-    for (int ring = 0; ring < 2; ring++) { // the shadow: the outlined letters, offset and softened
-        float r = border + ring * border * 0.6f;
-        ImU32 col = C(0, 0, 0, A * (ring == 0 ? 70 : 40) / 255);
-        for (int i = 0; i < 12; i++) {
-            float a = i * 2.0f * kPi / 12;
-            dl->AddText(f, size, ImVec2(pen.x + sh.x + cosf(a) * r, pen.y + sh.y + sinf(a) * r), col, t);
-        }
-    }
-    ImU32 line = C(0x2C, 0x15, 0x1B, A);
-    int n = border > 2.5f ? 16 : 10;
-    for (int i = 0; i < n; i++) {
-        float a = i * 2.0f * kPi / n;
-        dl->AddText(f, size, ImVec2(pen.x + cosf(a) * border, pen.y + sinf(a) * border), line, t);
-    }
-    int v0 = dl->VtxBuffer.Size;
-    dl->AddText(f, size, pen, C(255, 255, 255, A), t);
-    ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, ImVec2(pen.x, pen.y + oy), ImVec2(pen.x, pen.y + oy + h),
-                                                  C(0xF4, 0xEF, 0x89), C(0xD2, 0x68, 0x4B));
-}
-
-// The name, one letter under the other down the inner edge, stamped in one by one, in the name's face: white into
-// the fighter's colour, a dark ink outline and a shadow (asked for: down the side, in a brush face).
-static void name_column(ImDrawList *dl, const Panel &p, const char *name, ImVec4 th, double start, double now) {
-    ImFont *f = face(Ui_FontName());
-    int n = (int)strlen(name);
-    if (n == 0) {
-        return;
-    }
-    float top = p.y0 + p.H * 0.035f, avail = p.H * 0.70f, colW = p.W * 0.34f, cx = p.X(p.W * 0.19f);
-    float tot = 0.0f, maxw = 0.0f, gap = 10.0f, space = 34.0f; // (at size 100)
-    for (int i = 0; i < n; i++) {
-        char c[2] = {name[i], 0};
-        float ox, oy, w, h;
-        if (name[i] == ' ') {
-            tot += space;
-            continue;
-        }
-        ink_box(f, 100.0f, c, &ox, &oy, &w, &h);
-        tot += h;
-        maxw = fmaxf(maxw, w);
-    }
-    tot += gap * (n - 1);
-    float size = fminf(100.0f * colW / fmaxf(maxw, 1.0f), 100.0f * avail / fmaxf(tot, 1.0f));
-    size = fminf(size, p.H * 0.11f);
-    float k = size / 100.0f, y = top;
-    ImU32 lite = Cmix(th, ImVec4(1, 1, 1, 1), 0.70f);
-    for (int i = 0; i < n; i++) {
-        char c[2] = {name[i], 0};
-        float ox, oy, w, h;
-        if (name[i] == ' ') {
-            y += (space + gap) * k;
-            continue;
-        }
-        ink_box(f, 100.0f, c, &ox, &oy, &w, &h);
-        float t = (float)(now - (start + 0.25 + i * 0.05)) / 0.16f;
-        if (t > 0.0f) {
-            float s = 1.0f + (1.0f - ease_out(t)) * 1.0f, al = clamp01(t * 1.5f);
-            ImVec2 c0(cx, y + h * k * 0.5f);
-            ImU32 ink = C(10, 4, 2, (int)(200 * al));
-            text_centre(dl, f, size * s, ImVec2(c0.x + size * 0.04f, c0.y + size * 0.05f), c, ink, ink, ink, 0.0f, al); // (shadow)
-            text_centre(dl, f, size * s, c0, c, C(255, 255, 255), lite, C(12, 6, 4, (int)(255 * al)), fmaxf(1.5f, size * 0.055f), al);
-        }
-        y += (h + gap) * k;
-    }
-}
-
-// A line of text across the panel at cy, at most h high, in the game's lettering; on two lines when one would be
-// too small for the panel's width.
-static void text_block(ImDrawList *dl, const Panel &p, const char *text, float cy, float h, float al) {
-    if (text[0] == '\0' || al <= 0.0f) {
-        return;
-    }
-    ImFont *f = face(Ui_FontForm());
-    char l1[64], l2[64];
-    float w = p.W * 0.88f, cx = p.X(p.W * 0.5f);
-    float size = fit_size(f, text, w, h);
-    const char *sp = strchr(text, ' ');
-    if (size < h * 0.62f && sp != NULL) { // split at the space nearest the middle
-        const char *best = sp;
-        long half = (long)strlen(text) / 2;
-        for (const char *q = sp; q != NULL; q = strchr(q + 1, ' ')) {
-            if (labs((long)(q - text) - half) < labs((long)(best - text) - half)) {
-                best = q;
-            }
-        }
-        snprintf(l1, sizeof(l1), "%.*s", (int)(best - text), text);
-        snprintf(l2, sizeof(l2), "%s", best + 1);
-        size = fminf(fit_size(f, l1, w, h * 0.78f), fit_size(f, l2, w, h * 0.78f));
-        game_text(dl, f, size, ImVec2(cx, cy - h * 0.48f), l1, al);
-        game_text(dl, f, size, ImVec2(cx, cy + h * 0.48f), l2, al);
-        return;
-    }
-    game_text(dl, f, size, ImVec2(cx, cy), text, al);
-}
-
 static void draw_panel(ImDrawList *dl, const Panel &p, const FpState &st, int side, Anim &an, double now) {
     const FpSide &s = st.side[side];
     const FpMember &m = s.m[s.active];
@@ -829,12 +663,12 @@ static void draw_panel(ImDrawList *dl, const Panel &p, const FpState &st, int si
     }
     bool ko = m.hpMax > 0 && m.hp <= 0;
 
-    // where the portrait goes: the head a little toward the screen's edge, clear of the name
+    // Keep the portrait's focal point centered in the artwork panel.
     float enter = ease_out((float)(now - an.enterAt - 0.05) / 0.55f);
     float swap = ease_out((float)(now - an.swapAt) / 0.35f);
     float sc = p.H * 0.78f / ART_H; // (large: the panel's height, the sides fading out)
     float out = (1.0f - enter) * (p.W + ART_W * sc * 0.5f) + (1.0f - swap) * p.W * 0.7f; // (comes in from the screen's edge)
-    ImVec2 head(p.X(p.W * 0.58f + out), p.y0 + p.H * 0.26f); // the face, beside the name (still: asked for)
+    ImVec2 head(p.X(p.W * 0.50f + out), p.y0 + p.H * 0.26f);
 
     background(dl, p, th, head, now);
     dl->PushClipRect(ImVec2(p.x0, p.y0), ImVec2(p.x1, p.y1), true);
@@ -851,14 +685,6 @@ static void draw_panel(ImDrawList *dl, const Panel &p, const FpState &st, int si
     if (swap < 1.0f) { // a new fighter: a white flash
         dl->AddRectFilled(ImVec2(p.x0, p.y0), ImVec2(p.x1, p.y1), C(255, 255, 255, (int)(170 * (1.0f - swap))));
     }
-    char full[96], name[64], form[64];
-    const char *nm = chara_name(m.chara);
-    snprintf(full, sizeof(full), "%s", nm != NULL ? nm : "???");
-    split_name(full, name, sizeof(name), form, sizeof(form));
-    double nameAt = an.swapAt > an.enterAt ? an.swapAt : an.enterAt;
-    // the name down the inner edge in its face, the form across the bottom in the game's lettering
-    name_column(dl, p, name, th, nameAt, now);
-    text_block(dl, p, form, p.y1 - p.H * 0.075f, p.H * 0.048f, clamp01((float)(now - nameAt - 0.45) / 0.3f));
     dl->PopClipRect();
     // a gold line along the screen's edge
     float ex = p.right ? p.x1 - 1.5f : p.x0 + 1.5f;
@@ -908,5 +734,22 @@ bool FightPanels_Draw(ImDrawList *dl, float lx, float rx, float y0, float y1, fl
         }
     }
     sAlpha = 1.0f;
+    return true;
+}
+
+// For the script mods (gs/mods_ui.cpp, hud.portrait): the portrait at `path` as a texture, its three bands stacked
+// (colour, grey, a white silhouette; ART_W x ART_H each), the head's square in it and the face's point, the one these
+// panels place (pixels of a band). Shares these panels' cache. false = there is none.
+bool FightPanels_Art(const char *path, int chara, int costume, SDL_GPUTexture **tex, float *hx, float *hy, float *hs, float *fx,
+                     float *fy) {
+    Art *a = art_get(path, ImGui::GetTime());
+    if (a == NULL) {
+        return false;
+    }
+    *tex = a->tex;
+    *hx = a->hx;
+    *hy = a->hy;
+    *hs = a->hs;
+    face_point(a, chara, costume, fx, fy);
     return true;
 }

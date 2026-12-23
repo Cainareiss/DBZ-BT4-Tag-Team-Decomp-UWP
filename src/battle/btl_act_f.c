@@ -2,6 +2,9 @@ extern int TagBattle_Active(void);
 #include "common.h"
 extern s32 Bt4_HasRecoveryVariant(void *chr);
 #include "battle/btl_act_f.h"
+#include "battle/bt4_balance.h"
+#include "battle/bt4_private_balance.h"
+#include "battle/btl_char_mgr.h"
 
 /*
  * Blast 2 / Ultimate Blast actions: 0x1F5460..0x1FC2B0, in two parts (to 0x1F8C00, and from there the rush
@@ -121,8 +124,12 @@ extern s32 BtlSuper_GetRecoilDamage(BtlSuperChr *chr, s32 cls);  /* health cost 
 extern s32 BtlSuper_GetHitDirKind(BtlSuperChr *chr, s32 cls);  /* kind 0..9 (s8) */
 extern s32 BtlSuper_GetStepCount(BtlSuperChr *chr, s32 cls);  /* number of rush steps, at least 1 */
 extern s32 BtlSuper_GetDrain(BtlSuperChr *chr, s32 cls);  /* health drained */
+extern s32 Bt4Balance_FasterRecovery(void *chr);
 extern s32 BtlSuper_GetCooldownFrames(BtlSuperChr *chr, s32 cls);  /* cooldown: seconds * 30 */
 extern s32 BtlSuper_GetChargeLimitFrames(BtlSuperChr *chr, s32 cls);  /* charge time: seconds * 30 */
+#ifdef BT4_TAG_TEAM_EXPANDED
+extern s32 BtlSuper_GetReleaseDelayFrames(BtlSuperChr *chr, s32 cls);
+#endif
 extern s32 BtlSuper_GetDamage(BtlSuperChr *chr, s32 cls, s32 a2, s32 a3); /* damage */
 extern s32 BtlSuper_GetKiCost(BtlSuperChr *chr, s32 cls);  /* ki cost (halved with ability 0x2B) */
 extern s32 BtlSuper_IsThrow(BtlSuperChr *chr, s32 cls);  /* one of the technique's four reactions is 0x22 (a catch) */
@@ -625,6 +632,11 @@ void BtlAct_SuperBeamHandler(BtlSuperChr *chr, s32 phase) {
         case 0x127:
         case 0x149:
             aim = 1;
+            {
+                extern f32 Bt4Balance_SuperStartup(BtlSuperChr *, s32);
+                f32 rate = Bt4Balance_SuperStartup(chr, cls);
+                if (rate > 1.0f) BtlAnim_SetStep(chr, 2.0f * rate);
+            }
             BtlAnim_AdvanceThen(chr, SUPER_ANIM(cls, 1), 0.0f, 0);
             BtlSuper_RequestHitStop(chr, 0);
             BtlSuper_SetClass(chr, cls);
@@ -695,6 +707,7 @@ void BtlAct_SuperBeamHandler(BtlSuperChr *chr, s32 phase) {
         case 0x10B:
         case 0x12D:
         case 0x14F:
+            if (cls == 3 && Bt4Balance_FasterRecovery(chr)) BtlAnim_SetStep(chr, 3.0f);
             if (BtlAnim_Advance(chr, 0)) {
                 chr->work[1] = 1;
             }
@@ -889,6 +902,7 @@ void BtlAct_SuperWarpBeamHandler(BtlSuperChr *chr, s32 phase) {
         case 0x10B:
         case 0x12D:
         case 0x14F:
+            if (cls == 3 && Bt4Balance_FasterRecovery(chr)) BtlAnim_SetStep(chr, 3.0f);
             if (BtlAnim_Advance(chr, 0)) {
                 chr->work[1] = 1;
             }
@@ -1029,6 +1043,7 @@ void BtlAct_SuperLongBeamHandler(BtlSuperChr *chr, s32 phase) {
         case 0x10B:
         case 0x12D:
         case 0x14F:
+            if (cls == 3 && Bt4Balance_FasterRecovery(chr)) BtlAnim_SetStep(chr, 3.0f);
             if (BtlAnim_Advance(chr, 0)) {
                 chr->work[1] = 1;
             }
@@ -1073,6 +1088,14 @@ void BtlAct_SuperLongBeamHandler(BtlSuperChr *chr, s32 phase) {
  * the charge time (a third with ability 0x4A).
  */
 void BtlAct_SuperChargeHandler(BtlSuperChr *chr, s32 phase) {
+#ifdef BT4_TAG_TEAM_EXPANDED
+    s32 *releaseDelay = &chr->work[3];
+
+    if (phase == 0) {
+        s32 delay = BtlSuper_GetReleaseDelayFrames(chr, BtlAct_GetCurrentClass(chr));
+        *releaseDelay = delay > 0 ? delay : -1;
+    }
+#endif
     s32 *timer = &chr->work[2];
     s32 cls = BtlAct_GetCurrentClass(chr);
 
@@ -1110,8 +1133,13 @@ void BtlAct_SuperChargeHandler(BtlSuperChr *chr, s32 phase) {
             aim = 1;
             BtlSuper_SetClass(chr, cls);
             BtlChar_SetFlag(chr, 0x53);
-            if (++*timer >= limit) {
-                chr->work[0] |= 1;
+#ifdef BT4_TAG_TEAM_EXPANDED
+            if (!(chr->work[0] & 1) || *releaseDelay < 0)
+#endif
+            {
+                if (++*timer >= limit) {
+                    chr->work[0] |= 1;
+                }
             }
             chr->charge = *timer * 2.0f / limit;
             if (BtlMember_HasAbility(chr, 0x4A)) {
@@ -1128,6 +1156,12 @@ void BtlAct_SuperChargeHandler(BtlSuperChr *chr, s32 phase) {
                 chr->chargeFull++;
             }
             if (chr->work[0] & 1) {
+#ifdef BT4_TAG_TEAM_EXPANDED
+                if (*releaseDelay > 0) {
+                    --*releaseDelay;
+                    break;
+                }
+#endif
                 BtlAnim_Request(chr, SUPER_ANIM(cls, 2), 0.0f);
                 *timer = 0;
             }
@@ -1160,6 +1194,7 @@ void BtlAct_SuperChargeHandler(BtlSuperChr *chr, s32 phase) {
         case 0x10B:
         case 0x12D:
         case 0x14F:
+            if (cls == 3 && Bt4Balance_FasterRecovery(chr)) BtlAnim_SetStep(chr, 3.0f);
             if (BtlAnim_Advance(chr, 0)) {
                 chr->work[1] = 1;
             }
@@ -1336,6 +1371,7 @@ void BtlAct_SuperRepeatHandler(BtlSuperChr *chr, s32 phase) {
         case 0x10B:
         case 0x12D:
         case 0x14F:
+            if (cls == 3 && Bt4Balance_FasterRecovery(chr)) BtlAnim_SetStep(chr, 3.0f);
             if (BtlAnim_Advance(chr, 0)) {
                 chr->work[1] = 1;
             }
@@ -1476,6 +1512,7 @@ void BtlAct_SuperQuickBeamHandler(BtlSuperChr *chr, s32 phase) {
         case 0x10B:
         case 0x12D:
         case 0x14F:
+            if (cls == 3 && Bt4Balance_FasterRecovery(chr)) BtlAnim_SetStep(chr, 3.0f);
             if (BtlAnim_Advance(chr, 0)) {
                 chr->work[1] = 1;
             }
@@ -1569,6 +1606,7 @@ void BtlAct_SuperQuickLongBeamHandler(BtlSuperChr *chr, s32 phase) {
         case 0x10B:
         case 0x12D:
         case 0x14F:
+            if (cls == 3 && Bt4Balance_FasterRecovery(chr)) BtlAnim_SetStep(chr, 3.0f);
             if (BtlAnim_Advance(chr, 0)) {
                 chr->work[1] = 1;
             }
@@ -1739,7 +1777,7 @@ extern void BtlChar_ResetUnk1310(ActGChr *chr);
 extern void BtlChange_RequestObject(s32 player, s32 id, s32 costume, s32 variant, s32 slot);
 extern void BtlPartner_LinkToOwner(ActGChr *chr);
 extern void BtlPartner_SetFlag80(ActGChr *chr, s32 on);
-extern void BtlPartner_PlayAnim(ActGChr *chr, s32 anim);
+extern void BtlPartner_PlayTechniqueAnim(ActGChr *chr, s32 anim, s32 move);
 extern s32 BtlPartner_StepAnim(ActGChr *chr);
 extern void BtlPartner_Release(ActGChr *chr);
 #define BtlMember_Damage ((void (*)(ActGChr *chr, s32 amount, s32 flags))BtlMember_Damage)
@@ -2205,6 +2243,17 @@ void BtlAct_SuperRushSequenceHandler(ActGChr *chr, s32 phase) {
             if (level < chr->thr.unk10 - 1) {
                 BtlAnim_AdvanceThen(chr, BtlAnim_GetId(chr) + 1, 0.0f, 0);
             } else {
+#ifdef PORT
+                /* Finish the original two-character cinematic before changing
+                   either model. The body transaction then streams both bodies. */
+                if (BtlAnim_Advance(chr, 0)) {
+                    if (chr->work[0] & 1) {
+                        extern void Bt4BodyChange_Queue(s32,s32);
+                        Bt4BodyChange_Queue(chr->thr.atkSide,chr->thr.defSide);
+                    }
+                    chr->work[1] = 1;
+                }
+#else
                 switch (*stepA) {
                     case 0:
                         if ((chr->work[0] & 1) && BtlAnim_IsNew(chr)) {
@@ -2234,6 +2283,7 @@ void BtlAct_SuperRushSequenceHandler(ActGChr *chr, s32 phase) {
                         chr->work[1] = 1;
                         break;
                 }
+#endif
             }
         } else {
             s32 okA = 0;
@@ -2251,7 +2301,7 @@ void BtlAct_SuperRushSequenceHandler(ActGChr *chr, s32 phase) {
                                 }
                             }
                         }
-                        BtlPartner_PlayAnim(chr, level - chr->thr.unk18 + 0x19D);
+                        BtlPartner_PlayTechniqueAnim(chr, level - chr->thr.unk18 + 0x19D, slot - 2);
                     }
                     BtlPartner_StepAnim(chr);
                 }
@@ -3045,6 +3095,10 @@ void BtlAct_ClashStruggleHandler(ActGChr *chr, s32 phase) {
         BtlChar_SetFlag(chr, 0x45);
         BtlChar_SetFlag(chr, 0x46);
         BtlChar_SetFlag(chr, 0x134);
+#ifdef BT4_TAG_TEAM_EXPANDED
+        {extern s32 TagFusion_ClashExtra(s32,s32);
+         if(chr->actionFrame>=0x10 && TagFusion_ClashExtra(chr->player,0x50))chr->clashPower+=3;}
+#endif
         if (chr->actionFrame >= 0x10 && BtlInput_TestAction(chr, 0x50, 1)) {
             chr->clashPower += 3;
 #ifdef PORT /* PC build: BT3_CLASH_LOG=1 says what a clash counts (testing the Square option) */
@@ -3087,7 +3141,20 @@ void BtlAct_ClashLostHandler(ActGChr *chr, s32 phase) {
     if (phase == 0) {
         BtlAnim_Play(chr, 0x172, 0.0f);
         ChrCam_RequestCut(chr, 1, chr->player + 0x21);
-        if (!Bt4_HasRecoveryVariant(chr)) {
+#ifdef BT4_TAG_TEAM_EXPANDED
+        {
+            extern BtlMgrMember *BtlMember_GetActive(void *chr);
+            const BtlMgrMember *member = BtlMember_GetActive(chr);
+            if (Bt4_ExtraFormsAllowed() && member->chara == BT4_ZAMASU_FUSED &&
+                member->clashCorruption == BT4_CLASH_CORRUPTION_PENDING) {
+                BtlAct_SetFormCurrent(chr);
+                chr->form.costume = BT4_ZAMASU_CORRUPTED_OUTFIT;
+                chr->form.unk14 = 0;
+                chr->work[0] |= 1;
+            }
+        }
+#endif
+        if (!(chr->work[0] & 1) && !Bt4_HasRecoveryVariant(chr)) {
             chr->work[0] |= 1;
             BtlAct_SetFormCurrent(chr);
         }
@@ -3182,6 +3249,14 @@ s32 BtlAct_SuperLaunchedUpHandler(ActGChr *chr, s32 phase) {
  * on every frame: the battle is frozen until the model has loaded.
  */
 s32 BtlAct_ChangeRandomCharaHandler(ActGChr *chr, s32 phase) {
+#ifdef BT4_TAG_TEAM_EXPANDED
+    {extern s32 TagFusion_Separating(s32);extern void TagFusion_Action(void *,s32);
+     if(TagFusion_Separating(chr->player)){TagFusion_Action(chr,phase);return 0;}}
+#endif
+#ifdef PORT
+    {extern s32 Bt4BodyChange_Active(s32);extern void Bt4BodyChange_Action(void *,s32);
+     if(Bt4BodyChange_Active(chr->player)){Bt4BodyChange_Action(chr,phase);return 0;}}
+#endif
     s32 *step = &chr->work[2];
 
     if (phase == 1) {
@@ -3244,6 +3319,11 @@ void BtlActThrow_SetupDamage(ActGChr *chr, s32 extraHit) {
         chr->queue.hits++;
     }
     damage = BtlAtk_GetDamage(chr);
+    {
+        extern s32 BtlCharApi_GetChara(s32 actor);
+        const Bt4BalanceRule *rule = Bt4Balance_Rule(BtlCharApi_GetChara(chr->objId));
+        damage = damage * (100 + rule->throwPercent) / 100;
+    }
     chr->queue.unk0 = damage;
     chr->queue.total = damage;
     chr->queue.perHit = damage / (chr->queue.hits + 5);

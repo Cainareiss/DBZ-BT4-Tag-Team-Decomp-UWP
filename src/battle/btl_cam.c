@@ -4,6 +4,12 @@ extern int TagBattle_Active(void);
 #include "main.h"
 #include "battle/battle.h"
 #include "battle/btl_cam.h"
+#ifdef PORT
+extern int Port_NetView(void);
+extern int TagBattle_Network(void);
+extern s32 BtlSeq_IsFighting(void);
+#include "battle/stg_a.h" /* (script mods' camera: the stage) */
+#endif
 #include "battle/btl_demo_cam.h"
 #include "battle/tag_team_native.h"
 #include "sys/heap.h"
@@ -11,6 +17,7 @@ extern int TagBattle_Active(void);
 #ifdef PORT
 #include "../../port/src/port_host.h"
 #include "../../port/src/gs/presentation.h"
+#include "../../port/src/gs/mods.h"
 #endif
 
 /* Battle camera, 0x23E040-0x23F620. See battle/btl_cam.h for the structures and the per-frame flow. */
@@ -339,10 +346,148 @@ void BtlCam_InitViews(void) {
     }
 }
 
+#ifdef PORT
+/* A camera mod's zoom, kept in the view's own projection (view2screen, view2clip): the passes that build their
+   transform from the view's parts (the ground shadows, Vu1Pkt_LoadProg6: view2screen * world2view2) then agree with
+   the picture; zoomed only for the moment of View_UpdateMatrices, the shadows were drawn with the game's projection
+   and a moved camera, in the wrong place. The projection without the zoom is kept here, per view, and the zoom put
+   on it again each frame (never on itself). A projection the game made anew (a new picture shape, a split-screen
+   layout copied over the view) is recognised by not being the zoomed one, and becomes the base. Returns 1 when
+   the view's projection was replaced since the last call (the caller zooms and builds again). */
+static Mtx44 sPortBase[2][2], sPortZoomed[2][2];
+static s32 sPortZoomOn[2];
+
+static s32 Mtx_PortSame(Mtx44 *a, Mtx44 *b) {
+    s32 i;
+    for (i = 0; i < 16; i++) {
+        if (((f32 *)a)[i] != ((f32 *)b)[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static s32 BtlCam_PortZoom(BtlCamView *view, s32 zoom) {
+    s32 k = view->index & 1;
+    s32 replaced = 0;
+    f32 z;
+    if (sPortZoomOn[k]) {
+        if (Mtx_PortSame(&view->view.view2screen, &sPortZoomed[k][0]) && Mtx_PortSame(&view->view.view2clip, &sPortZoomed[k][1])) {
+            view->view.view2screen = sPortBase[k][0]; /* (back to the game's, to zoom it afresh) */
+            view->view.view2clip = sPortBase[k][1];
+        } else {
+            replaced = 1; /* (made anew by the game: that is the base now) */
+        }
+    }
+    sPortZoomOn[k] = 0;
+    if (zoom == 1000 || zoom <= 0) {
+        return replaced;
+    }
+    z = (f32)zoom / 1000.0f;
+    sPortBase[k][0] = view->view.view2screen;
+    sPortBase[k][1] = view->view.view2clip;
+    view->view.view2screen.m[0][0] *= z;
+    view->view.view2screen.m[1][1] *= z;
+    view->view.view2clip.m[0][0] *= z;
+    view->view.view2clip.m[1][1] *= z;
+    sPortZoomed[k][0] = view->view.view2screen;
+    sPortZoomed[k][1] = view->view.view2clip;
+    sPortZoomOn[k] = 1;
+    return replaced;
+}
+#endif
+
+#ifdef PORT
+/* The zoom the script mods asked for each view (thousandths, 1000 the game's: port/src/mods_game.c), set by
+   BtlCam_UpdateView. How much wider than the game's the selected view is drawn: the culling of what is drawn (the
+   stage's frustum, src/battle/stg_a.c; the effects' clip planes, eft_a.c) widens by as much, or what the wider view
+   shows at its edges is left out. 1 without (never narrower than the game's). */
+PORT_HOST static s32 sPortZoomView[2] = {1000, 1000};
+/* Host presentation state. A priority/chase override can read the same view
+ * twice during one blank, and rollback can rebuild old blanks. Neither should
+ * advance Lua inertia or stage-collision hysteresis a second time. */
+PORT_HOST static struct {
+    s32 valid, side, obj, zoom;
+    u32 blank;
+    Vec4 pos, rot;
+} sPortCameraPose[2];
+PORT_HOST static struct {
+    s32 valid, obj, stage;
+    u32 blank;
+    Vec4 pos, rot;
+} sOnlineCamera[2];
+PORT_HOST static f32 sPortCollisionHeld[2] = {1.0f, 1.0f};
+PORT_HOST static s32 sPortCollisionClear[2], sPortCollisionObj[2];
+f32 Port_CamCull(void) {
+    s32 zoom;
+    if (gBtlCam == NULL || gBtlCam->cur == NULL) {
+        return 1.0f;
+    }
+    zoom = sPortZoomView[gBtlCam->cur->index & 1];
+    return zoom > 0 && zoom < 1000 ? 1000.0f / (f32)zoom : 1.0f;
+}
+
+/* A pose the script mods gave (view->pos) kept out of the stage: traced from what the fighter's camera looks at
+   (the fighter) to it, as the game traces its own camera (btl_char_cam_modes.c), and a hit stops it a clearance
+   (4: a fifth of a fighter) before the stage: on the surface its face filled the picture. Held (hysteresis): a
+   nearer limit is taken at once (eased), a farther one only after the way has been clear for 15 frames, then eased
+   out; the game's camera sways, and a limit that came and went with it made the view wobble. The trace only reads
+   the stage; the collision's query mode it sets (which the game's effect queries also use) is put back. */
+static f32 SpecCamera_StageRay(const f32 *from,const f32 *to);
+static void BtlCam_PortCollide(BtlCamView *view, s32 objId) {
+    extern void *BtlChar_FindByObjId(s32 objId);
+    u8 *chr = BtlChar_FindByObjId(objId);
+    s32 v = view->index & 1, i;
+    Vec4 target;
+    f32 f = 1.0f, len = 0.0f, got = 0.0f;
+
+    if (chr == NULL) {
+        return;
+    }
+    if (sPortCollisionObj[v] != objId) {
+        sPortCollisionHeld[v] = 1.0f;
+        sPortCollisionClear[v] = 0;
+        sPortCollisionObj[v] = objId;
+    }
+    target = *(Vec4 *)(chr + 0x450); /* (ChrCam.target, include/battle/btl_char_cam.h) */
+    /* Presentation collision reads the stage BVH without changing simulation scratch globals. */
+    f = SpecCamera_StageRay((const f32 *)&target,(const f32 *)&view->pos);
+    if (f < 1.0f) {
+        for (i = 0; i < 3; i++) {
+            f32 a = ((f32 *)&view->pos)[i] - ((f32 *)&target)[i];
+            len += a * a;
+        }
+        f = len > 0.0001f ? f - 4.0f / __builtin_sqrtf(len) : 0.0f;
+        f = f < 0.0f ? 0.0f : f > 1.0f ? 1.0f : f;
+    }
+    if (f < sPortCollisionHeld[v]) {
+        sPortCollisionHeld[v] += (f - sPortCollisionHeld[v]) * 0.5f;
+        sPortCollisionClear[v] = 0;
+    } else if (++sPortCollisionClear[v] >= 15) {
+        sPortCollisionHeld[v] += (f - sPortCollisionHeld[v]) * 0.1f;
+    }
+    f = sPortCollisionHeld[v];
+    for (i = 0; i < 3; i++) {
+        ((f32 *)&view->pos)[i] = ((f32 *)&target)[i] + f * (((f32 *)&view->pos)[i] - ((f32 *)&target)[i]);
+    }
+}
+#endif
+
 /* Turns a battle view's pose into its matrices and optionally loads them for drawing. */
 void BtlCam_BuildView(BtlCamView *view, s32 apply) {
     View_SetTransform(&view->view.world2view, &view->view.world2view2, &view->pos, &view->rot);
+#ifdef PORT
+    {
+        s32 zoom = sPortZoomView[view->index & 1];
+        BtlCam_PortZoom(view, zoom); /* (the zoom kept in the view: every pass that builds from its parts agrees) */
+        View_UpdateMatrices(&view->view, &view->pos);
+        if (BtlCam_PortZoom(view, zoom)) { /* (the projection was built again inside: zoomed again) */
+            View_UpdateMatrices(&view->view, &view->pos);
+        }
+    }
+#else
     View_UpdateMatrices(&view->view, &view->pos);
+#endif
     if (apply != 0) {
         View_Apply(&view->view, 1);
     }
@@ -352,6 +497,11 @@ void BtlCam_BuildView(BtlCamView *view, s32 apply) {
 void BtlCam_Reset(void) {
 #ifdef PORT
     sPortFreeCamLive = 0;
+    memset(sPortCameraPose, 0, sizeof(sPortCameraPose));
+    memset(sOnlineCamera, 0, sizeof(sOnlineCamera));
+    sPortCollisionHeld[0] = sPortCollisionHeld[1] = 1.0f;
+    memset(sPortCollisionClear, 0, sizeof(sPortCollisionClear));
+    sPortCollisionObj[0] = sPortCollisionObj[1] = -1;
     PortSpectator_EndBattle();
 #endif
     memset(gBtlCam, 0, sizeof(BtlCam));
@@ -378,15 +528,153 @@ void BtlCam_Term(void) {
     DemoCam_Term();
 }
 
+#ifdef PORT
+static void BtlCam_BlendOnlinePose(BtlCamView *view, Vec4 *previousPos, Vec4 *previousRot) {
+    f32 weight = Vec3_DistSq(previousPos, &view->pos) > 64.0f ? 0.32f : 0.80f;
+    for (s32 i = 0; i < 3; ++i) {
+        f32 *pos = (f32 *)&view->pos, *rot = (f32 *)&view->rot;
+        const f32 oldPos = ((f32 *)previousPos)[i], oldRot = ((f32 *)previousRot)[i];
+        f32 delta = rot[i] - oldRot;
+        if (delta > 3.14159265f) delta -= 6.28318531f;
+        if (delta < -3.14159265f) delta += 6.28318531f;
+        pos[i] = oldPos + weight * (pos[i] - oldPos);
+        rot[i] = oldRot + (delta > 0.25f || delta < -0.25f ? 0.32f : weight) * delta;
+        if (rot[i] > 3.14159265f) rot[i] -= 6.28318531f;
+        if (rot[i] < -3.14159265f) rot[i] += 6.28318531f;
+    }
+}
+
+/* Keep presentation history on the host, across rollback. Let continuous
+ * movement through, but spread sudden prediction corrections over a few
+ * visible ticks. The stage trace still runs on the resulting pose. */
+static void BtlCam_SmoothOnline(BtlCamView *view, s32 objId) {
+    extern s32 BtlSeq_IsFighting(void), ChrCam_IsCutActive(void *);
+    extern void *BtlChar_FindByObjId(s32);
+    extern u32 gPortLiveBlanks;
+    const s32 pane = view->index & 1;
+    __typeof__(sOnlineCamera[0]) *p = &sOnlineCamera[pane];
+    void *chr = BtlChar_FindByObjId(objId);
+    if ((!TagBattle_Network() && Port_NetView() < 0) || !Mods_WantCamera() || !chr ||
+        PortSpectator_Mode() || !BtlSeq_IsFighting() || ChrCam_IsCutActive(chr)) {
+        p->valid = 0;
+        return;
+    }
+    if (p->valid && p->obj == objId && p->stage == Battle_GetStage() && gPortLiveBlanks - p->blank <= 4) {
+        BtlCam_BlendOnlinePose(view, &p->pos, &p->rot);
+    }
+    p->valid = 1;
+    p->obj = objId;
+    p->stage = Battle_GetStage();
+    p->blank = gPortLiveBlanks;
+    p->pos = view->pos;
+    p->rot = view->rot;
+}
+
+static void BtlCam_PortMods(BtlCamView *view,s32 side,s32 objId) {
+        extern s32 gPortResim;
+        extern u32 gPortLiveBlanks;
+        extern void Port_NaturalFightCamera(s32,s32,s32);
+        extern void Port_ModsCamera(s32 side, s32 objId, s32 pos, s32 rot, s32 paused); /* (addresses in game memory) */
+        extern s32 Port_ModsCamZoom(s32 side);
+        extern s32 Port_ModsCamCollide(s32 side);
+        s32 k = view->index & 1;
+        if (gPortResim) return;
+        if(Mods_SplitScreen()&&!Port_PresentationSplitDrawing(-1)){
+            sPortZoomView[k]=1000;
+            return;
+        }
+#ifdef BT4_TAG_TEAM_EXPANDED
+        /* A fused pair shares one fighter camera, even in two viewports.
+         * Advance Lua inertia once, then reuse its pose for the spectator. */
+        if(TagBattle_Active()&&Battle_IsSplitScreen()&&sPortCameraPose[k^1].valid&&
+           sPortCameraPose[k^1].blank==gPortLiveBlanks&&sPortCameraPose[k^1].side==side&&sPortCameraPose[k^1].obj==objId){
+            sPortCameraPose[k]=sPortCameraPose[k^1];
+        }
+#endif
+        if (sPortCameraPose[k].valid && sPortCameraPose[k].blank == gPortLiveBlanks &&
+            sPortCameraPose[k].side == side && sPortCameraPose[k].obj == objId) {
+            view->pos = sPortCameraPose[k].pos;
+            view->rot = sPortCameraPose[k].rot;
+            sPortZoomView[k] = sPortCameraPose[k].zoom;
+            return;
+        }
+        Port_NaturalFightCamera(objId,(s32)(u32)&view->pos,(s32)(u32)&view->rot);
+        Port_ModsCamera(side, objId, (s32)(u32)&view->pos, (s32)(u32)&view->rot, (Battle_GetWork()->flags & BATTLE_FLAG_PAUSE)!=0);
+        sPortZoomView[view->index & 1] = Port_ModsCamZoom(side); /* (the zoom, the stage: what they also asked) */
+        BtlCam_SmoothOnline(view, objId);
+        if (Port_ModsCamCollide(side)) {
+            BtlCam_PortCollide(view, objId);
+        }
+        sPortCameraPose[k].valid = 1;
+        sPortCameraPose[k].blank = gPortLiveBlanks;
+        sPortCameraPose[k].side = side;
+        sPortCameraPose[k].obj = objId;
+        sPortCameraPose[k].pos = view->pos;
+        sPortCameraPose[k].rot = view->rot;
+        sPortCameraPose[k].zoom = sPortZoomView[k];
+}
+#endif
+
+#ifdef BT4_TAG_TEAM_EXPANDED
+void BtlCam_TestSplitSpectatorEye(s32 player, Vec4 *eye) {
+    *eye = gBtlCam->views[player].pos;
+}
+
+static void BtlCam_SplitSpectatorOrbit(BtlCamView *view, s32 player, s32 objId) {
+    Vec4 focus, proposed, resolved;
+    f32 yaw, pitch, dx, dy, dz, flat, distance, heading, elevation;
+    extern void BtlCharApi_GetBasePos(s32 objId, Vec4 *out);
+    extern f32 BtlCharApi_GetHeight(s32 objId);
+    if (!TagBattle_SplitOrbit(player, &yaw, &pitch)) return;
+    BtlCharApi_GetBasePos(objId, &focus);
+    focus.y -= .25f * BtlCharApi_GetHeight(objId);
+    dx = view->pos.x - focus.x;
+    dy = view->pos.y - focus.y;
+    dz = view->pos.z - focus.z;
+    flat = sqrtf(dx * dx + dz * dz);
+    distance = sqrtf(flat * flat + dy * dy);
+    if (distance < 1) distance = 1;
+    heading = atan2f(dx, dz) + yaw;
+    elevation = atan2f(dy, flat) + pitch;
+    if (elevation > 1.25f) elevation = 1.25f;
+    if (elevation < -1.25f) elevation = -1.25f;
+    proposed = focus;
+    proposed.x += distance * cosf(elevation) * sinf(heading);
+    proposed.y += distance * sinf(elevation);
+    proposed.z += distance * cosf(elevation) * cosf(heading);
+    BtlCam_TraceStage(&resolved, &proposed, &focus, NULL, NULL);
+    view->pos = resolved;
+    dx = focus.x - resolved.x;
+    dy = focus.y - resolved.y;
+    dz = focus.z - resolved.z;
+    view->rot.x = atan2f(-dy, sqrtf(dx * dx + dz * dz));
+    view->rot.y = atan2f(dx, dz);
+    view->rot.z = 0;
+}
+#endif
+
 /* Per frame: copies one side's fighter camera pose and priority into the selected view and builds it. */
 void BtlCam_UpdateView(s32 side) {
     BtlCamView *view = gBtlCam->cur;
-    s32 objId = BattleSide_GetObjId(side);
+    s32 objId, actor = side;
+#ifdef BT4_TAG_TEAM_EXPANDED
+    if (TagBattle_Active() && Battle_IsSplitScreen()) actor = TagBattle_SplitViewActor(side);
+#endif
+    objId = BattleSide_GetObjId(actor);
 
     if (Battle_IsSplitScreen()) {
         BtlCam_SetLayout(1, 0);
     }
     BtlCharApi_GetCamPose(objId, &view->pos, &view->rot);
+#ifdef PORT
+    /* Tag selects its actual viewer in UpdateOverride. Applying the Lua
+       camera here as well advances side 0's inertia for two different actors
+       in one tick, before the local actor's final camera is known. */
+    if(!TagBattle_Active()||Battle_IsSplitScreen())BtlCam_PortMods(view,side,objId);
+#endif
+#ifdef BT4_TAG_TEAM_EXPANDED
+    if (TagBattle_Active() && Battle_IsSplitScreen()) BtlCam_SplitSpectatorOrbit(view, side, objId);
+#endif
     view->priority = BtlCharApi_HasCamPriority(objId);
     BtlCam_BuildView(view, 1);
 }
@@ -530,6 +818,55 @@ void BtlCam_ApplyView(s32 scissor) {
 }
 
 #ifdef PORT
+/* Two temporary render views. Never change the battle's screenMode, fighter
+ * cameras or camera animation clocks to service a local Lua preference. */
+PORT_HOST static struct {
+    BtlCam camera;
+    View *current;
+    s32 zoom[2];
+    Mtx44 base[2][2],zoomed[2][2];
+    s32 zoomOn[2];
+    s32 active;
+} sPresentationSplitCamera;
+
+s32 BtlCam_PresentationSplitBegin(void) {
+    s32 pane,actor,obj,actors[2];
+    if(!Mods_SplitScreen()||!gBtlCam||sPresentationSplitCamera.active)return 0;
+    sPresentationSplitCamera.camera=*gBtlCam;
+    sPresentationSplitCamera.current=gBtlCamView;
+    memcpy(sPresentationSplitCamera.zoom,sPortZoomView,sizeof(sPortZoomView));
+    memcpy(sPresentationSplitCamera.base,sPortBase,sizeof(sPortBase));
+    memcpy(sPresentationSplitCamera.zoomed,sPortZoomed,sizeof(sPortZoomed));
+    memcpy(sPresentationSplitCamera.zoomOn,sPortZoomOn,sizeof(sPortZoomOn));
+    sPresentationSplitCamera.active=1;
+    actors[0]=Port_PresentationSplitActor(0);actors[1]=Port_PresentationSplitActor(1);
+    Port_PresentationSplitDrawing(1);
+    for(pane=0;pane<2;++pane){
+        BtlCamView *view=&gBtlCam->views[pane];
+        actor=actors[pane];obj=BattleSide_GetObjId(actor);
+        BtlCam_SelectView(pane);
+        BtlCam_SetViewLayout(view,pane?VIEW_LAYOUT_RIGHT:VIEW_LAYOUT_LEFT);
+        BtlCharApi_GetCamPose(obj,&view->pos,&view->rot);
+        BtlCam_PortMods(view,pane,obj);
+        BtlCam_BuildView(view,1);
+    }
+    return 1;
+}
+
+void BtlCam_PresentationSplitEnd(void) {
+    if(!sPresentationSplitCamera.active)return;
+    *gBtlCam=sPresentationSplitCamera.camera;
+    memcpy(sPortZoomView,sPresentationSplitCamera.zoom,sizeof(sPortZoomView));
+    memcpy(sPortBase,sPresentationSplitCamera.base,sizeof(sPortBase));
+    memcpy(sPortZoomed,sPresentationSplitCamera.zoomed,sizeof(sPortZoomed));
+    memcpy(sPortZoomOn,sPresentationSplitCamera.zoomOn,sizeof(sPortZoomOn));
+    gBtlCamView=sPresentationSplitCamera.current;
+    sPresentationSplitCamera.active=0;
+    Port_PresentationSplitDrawing(0);
+}
+#endif
+
+#ifdef PORT
 extern int Port_NetView(void); /* port/src/gs/net.c: the local player's view (0 or 1), or -1 */
 
 #include "spectator_collision.inc"
@@ -585,11 +922,168 @@ static s32 BtlCam_PortFreeCamera(s32 selected) {
     return 1;
 }
 #endif
+#ifdef PORT
+static void BtlCam_PortChaseView(s32 side) {
+    BtlCam_SelectView(side);
+    BtlCam_UpdateView(side);
+    /* UpdateView restores the native split-screen projection. Apply the
+     * local full-screen projection only after copying that pose. */
+    BtlCam_SetLayout(0,1);
+    BtlCam_ApplyView(1);
+}
+#ifdef BT4_TAG_TEAM_EXPANDED
+static f32 TagCam_Max(f32 a,f32 b){return a>b?a:b;}
+static f32 TagCam_Min(f32 a,f32 b){return a<b?a:b;}
+/* Keep the technique's own angle. Move it only far enough to contain both
+ * fighters, rather than replacing it with a distant overview. */
+static void BtlCam_TagJointFrame(s32 actor){
+    extern s32 TagAssist_CameraPartner(s32);
+    extern void BtlCharApi_GetBasePos(s32,Vec4 *);
+    extern f32 BtlCharApi_GetHeight(s32),BtlCharApi_GetRadius(s32);
+    extern f32 sinf(f32),cosf(f32);
+    extern int Port_AspectMilli(void);
+    s32 partner=TagAssist_CameraPartner(actor),i,j,k;
+    Vec4 p[2],eye,resolved,focus;
+    f32 height[2],radius[2],r[3],u[3],f[3],x[2],y[2],z[2];
+    f32 sy,cy,sp,cp,tv,th,back,mx=0,my=0;
+    if(partner<0||PortSpectator_Mode())return;
+    eye=gBtlCam->cur->pos;
+    sy=sinf(gBtlCam->cur->rot.y);cy=cosf(gBtlCam->cur->rot.y);
+    sp=sinf(gBtlCam->cur->rot.x);cp=cosf(gBtlCam->cur->rot.x);
+    r[0]=cy;r[1]=0;r[2]=-sy;u[0]=-sy*sp;u[1]=-cp;u[2]=-cy*sp;
+    f[0]=sy*cp;f[1]=-sp;f[2]=cy*cp;
+    tv=224.0f/gBtlCam->cur->view.screenDist;
+    th=tv*Port_AspectMilli()/1000.0f;
+    for(i=0;i<2;++i){
+        s32 obj=BattleSide_GetObjId(i?partner:actor);
+        BtlCharApi_GetBasePos(obj,&p[i]);height[i]=BtlCharApi_GetHeight(obj);radius[i]=BtlCharApi_GetRadius(obj)+2;
+        p[i].y-=height[i]*.5f;x[i]=y[i]=z[i]=0;
+        for(k=0;k<3;++k){f32 d=((f32 *)&p[i])[k]-((f32 *)&eye)[k];x[i]+=d*r[k];y[i]+=d*u[k];z[i]+=d*f[k];}
+    }
+    for(back=0;back<=80;back+=1){
+        f32 loX=-1e20f,hiX=1e20f,loY=-1e20f,hiY=1e20f;
+        for(i=0;i<2;++i){
+            f32 depth=z[i]+back-radius[i];
+            if(depth<2){loX=1;hiX=-1;break;}
+            for(j=-1;j<=1;j+=2){
+                f32 px=x[i]+radius[i]*j,py=y[i]+height[i]*.55f*j;
+                loX=TagCam_Max(loX,px-.92f*th*depth);hiX=TagCam_Min(hiX,px+.28f*th*depth);
+                loY=TagCam_Max(loY,py-.8f*tv*depth);hiY=TagCam_Min(hiY,py+.96f*tv*depth);
+            }
+        }
+        if(loX<=hiX&&loY<=hiY){mx=TagCam_Max(loX,TagCam_Min(0,hiX));my=TagCam_Max(loY,TagCam_Min(0,hiY));break;}
+    }
+    if(getenv("BT4_RENDER_TEST")&&getenv("BT4_TAG_ASSIST_TEST")){
+        static s32 logged;
+        if(!logged++)fprintf(stderr,"tag joint camera: eye=%.2f,%.2f,%.2f rot=%.2f,%.2f,%.2f dist=%.2f tan=%.2f,%.2f p=%.2f,%.2f,%.2f q=%.2f,%.2f,%.2f back=%.2f shift=%.2f,%.2f\n",
+            eye.x,eye.y,eye.z,gBtlCam->cur->rot.x,gBtlCam->cur->rot.y,gBtlCam->cur->rot.z,gBtlCam->cur->view.screenDist,tv,th,
+            x[0],y[0],z[0],x[1],y[1],z[1],back,mx,my);
+    }
+    if(back>80)return;
+    focus=p[0];
+    for(k=0;k<3;++k)((f32 *)&eye)[k]+=mx*r[k]+my*u[k]-back*f[k];
+    BtlCam_TraceStage(&resolved,&eye,&focus,NULL,NULL);
+    gBtlCam->cur->pos=resolved;BtlCam_BuildView(gBtlCam->cur,1);
+}
+#endif
+#endif
+#ifdef PORT
+static s32 BtlCam_PhotoOverride(void) {
+    extern s32 gPortPhotoFrozen;
+    extern s32 Port_PhotoKeys(void);
+    extern s32 Port_PhotoSpeed(void);
+    static s32 initialized;
+    static Vec4 pos, rot;
+    BtlCamView *view;
+    Mtx44 axes;
+    s32 keys, i, zoom;
+    f32 speed, x, y, z;
+
+    if (!gPortPhotoFrozen) {
+        initialized = 0;
+        return 0;
+    }
+    BtlCam_SelectView(0);
+    BtlCam_SetLayout(0, 0);
+    view = gBtlCam->cur;
+    if (!initialized) {
+        pos = view->pos;
+        rot = view->rot;
+        initialized = 1;
+    }
+    keys = Port_PhotoKeys();
+    rot.y += 0.035f * ((keys >> 1 & 1) - (keys & 1));
+    rot.x += 0.035f * ((keys >> 2 & 1) - (keys >> 3 & 1));
+    if (rot.x > 1.55f) rot.x = 1.55f;
+    if (rot.x < -1.55f) rot.x = -1.55f;
+    if (rot.y > 3.141593f) rot.y -= 6.283186f;
+    if (rot.y < -3.141593f) rot.y += 6.283186f;
+    View_SetTransform(&view->view.world2view, &view->view.world2view2, &pos, &rot);
+    Mtx_InverseRT(&axes, &view->view.world2view2);
+    speed = (f32)(1 << Port_PhotoSpeed());
+    x = speed * ((keys >> 5 & 1) - (keys >> 4 & 1));
+    y = speed * ((keys >> 7 & 1) - (keys >> 6 & 1));
+    z = speed * ((keys >> 9 & 1) - (keys >> 8 & 1));
+    for (i = 0; i < 3; ++i) {
+        ((f32 *)&pos)[i] += axes.m[0][i] * x + axes.m[1][i] * y + axes.m[2][i] * z;
+    }
+    view->pos = pos;
+    view->rot = rot;
+    zoom = sPortZoomView[0];
+    sPortZoomView[0] = 1000;
+    BtlCam_BuildView(view, 1);
+    sPortZoomView[0] = zoom;
+    return 1;
+}
+#endif
 /* Decides whether one full-screen view replaces the per-player views this frame; returns 1 if so. */
 s32 BtlCam_UpdateOverride(void) {
     s32 ret = 0;
     s32 idx;
 
+#ifdef PORT
+    if (BtlCam_PhotoOverride()) return 1;
+    if (getenv("BT4_RENDER_TEST") && getenv("BT4_ONLINE_CAMERA_REGRESSION") && BtlSeq_IsFighting()) {
+        BtlCamView view = {0};
+        Vec4 pos = {0}, rot = {0};
+        view.pos.x = 20.0f;
+        view.rot.y = -3.1f;
+        rot.y = 3.1f;
+        BtlCam_BlendOnlinePose(&view, &pos, &rot);
+        s32 pass = view.pos.x > 6.3f && view.pos.x < 6.5f && view.rot.y > 3.1f && view.rot.y < 3.14f;
+        view.pos.x = 1.0f;
+        BtlCam_BlendOnlinePose(&view, &pos, &rot);
+        pass &= view.pos.x > 0.79f && view.pos.x < 0.81f;
+        fprintf(stderr, "online camera step: correction damping and short-angle wrap %s\n", pass ? "PASS" : "FAIL");
+        exit(pass ? 0 : 3);
+    }
+#endif
+
+    if(TagBattle_Active()&&Battle_IsSplitScreen()){
+        extern s32 TagBattle_SharedCutOwner(void);
+        const s32 shared=TagBattle_SharedCutOwner();
+        if(shared>=0){
+            BtlCam_SelectView(0);
+            BtlCam_SetLayout(0,1);
+            BtlCharApi_GetCamPose(BattleSide_GetObjId(shared),&gBtlCam->cur->pos,&gBtlCam->cur->rot);
+            BtlCam_BuildView(gBtlCam->cur,1);
+            if(DemoCam_IsActive())DemoCam_Update();
+            return 1;
+        }
+        if(DemoCam_IsActive()){
+            extern s32 BtlSeq_IsFighting(void),Port_SpecialMoveCameras(s32);
+            DemoCam_Update();
+#ifdef BT4_TAG_TEAM_EXPANDED
+            if (BtlSeq_IsFighting() && (TagBattle_SplitSpectating(0) || TagBattle_SplitSpectating(1))) {
+                BtlCam_SelectView(0);
+                BtlCam_ApplyView(1);
+                return 0;
+            }
+#endif
+            return !BtlSeq_IsFighting()||Port_SpecialMoveCameras(-1);
+        }
+        return 0;
+    }
     if (TagBattle_Active()) {
         /* Each TAG client keeps its own fighter's camera. Another fighter's
          * cut must not replace the local view. Advance shared demo animation
@@ -613,10 +1107,14 @@ s32 BtlCam_UpdateOverride(void) {
         BtlCam_SelectView(0);
         BtlCam_SetLayout(0, 1);
         BtlCharApi_GetCamPose(BattleSide_GetObjId(focus),&gBtlCam->cur->pos,&gBtlCam->cur->rot);
+#ifdef PORT
+        BtlCam_PortMods(gBtlCam->cur,0,BattleSide_GetObjId(focus));
+#endif
         BtlCam_BuildView(gBtlCam->cur,1);
         own=BtlObj_Get(BattleSide_GetObjId(0));
         if(DemoCam_IsActive()) {
-            s32 local=demoOwner>=0 && demoOwner==focus;
+            extern s32 Port_SpecialMoveCameras(s32 change);
+            s32 local=demoOwner>=0 && demoOwner==focus && Port_SpecialMoveCameras(-1);
             DemoCam_Update();
             if(!local) { BtlCam_SelectView(0); BtlCam_ApplyView(1); }
         }
@@ -631,6 +1129,9 @@ s32 BtlCam_UpdateOverride(void) {
             BtlCam_BuildView(gBtlCam->cur,1);
         }
 #ifdef PORT
+        #ifdef BT4_TAG_TEAM_EXPANDED
+        BtlCam_TagJointFrame(localActor);
+        #endif
         (void)BtlCam_PortFreeCamera(1);
 #endif
         return 1;
@@ -654,11 +1155,17 @@ s32 BtlCam_UpdateOverride(void) {
         if (idx < 0) {
             idx = Port_NetView();
         }
+        if (Mods_WantCamera() && !PortSpectator_Mode() && BtlSeq_IsFighting() && Port_NetView() >= 0) {
+            idx = Port_NetView();
+        }
 #endif
         if (idx >= 0) {
             BtlCam_SelectView(idx);
             ret = 1;
             BtlCam_SetLayout(0, 1);
+            /* A view switch still needs its matrices when it was full-size
+               already. Rollback can leave the other side's matrices loaded. */
+            BtlCam_ApplyView(1);
         }
     }
     if (DemoCam_IsActive() != 0) {
@@ -666,6 +1173,19 @@ s32 BtlCam_UpdateOverride(void) {
         ret = 1;
     }
 #ifdef PORT
+    {
+        extern s32 Port_SpecialMoveCameras(s32 change);
+        extern s32 Battle_GetHumanSide(void);
+        extern void *BtlChar_Get(s32 actor);
+        extern s32 BtlAct_GetCurrent(void *chr),ChrCam_IsCutActive(void *chr);
+        s32 side=Port_NetView(),i,special=0;
+        if(side<0)side=Battle_GetHumanSide();if(side<0||side>1)side=0;
+        for(i=0;i<2;++i){s32 a=BtlAct_GetCurrent(BtlChar_Get(i));if(a>=0xFD&&a<=0x13B)special=1;}
+        if(special&&!Port_SpecialMoveCameras(-1)){
+            BtlCam_PortChaseView(side);
+            ret=1;
+        }
+    }
     if (BtlCam_PortFreeCamera(ret)) {
         ret = 1;
     }
@@ -709,6 +1229,26 @@ s32 TagBattle_HudHead(s32 actor,f32 *out) {
 }
 s32 TagBattle_HudProject(f32 *head,f32 *out) { return sTagHudViewValid && ThProject(sTagHudProjection,head,sTagHudNear,out); }
 void TagBattle_HudRear(f32 *head,f32 *out) { ThRear(sTagHudView,head,out); }
+
+/* Stable per-viewport ally anchor. The standing height avoids animation/head
+ * expression jitter; these read-only queries do not touch collision scratch. */
+#ifdef PORT
+s32 TagBattle_HudAllyProject(s32 pane,s32 actor,f32 *out) {
+    extern void BtlCharApi_GetBasePos(s32,Vec4 *);
+    extern f32 BtlCharApi_GetHeight(s32);
+    Vec4 head;
+    View *view;
+    s32 obj;
+    if(!gBtlCam || pane<0 || pane>1 || actor<0 || actor>=TagBattle_Count())return 0;
+    view=&gBtlCam->views[pane].view;
+    obj=BattleSide_GetObjId(actor);
+    BtlCharApi_GetBasePos(obj,&head);
+    head.y-=BtlCharApi_GetHeight(obj)*.85f+4.0f;
+    if(!ThProject((f32 *)&view->world2screen,(f32 *)&head,view->nearZ,out))return 0;
+    if(!(out[0]>=0&&out[0]<=512&&out[1]>=0&&out[1]<=448))return 0;
+    return SpecCamera_StageRay((f32 *)&view->pos,(f32 *)&head)>=.985f;
+}
+#endif
 
 /* Clears the debug camera's own view and gives it the full-screen layout. */
 void DbgCam_Init(void) {

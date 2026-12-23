@@ -16,6 +16,11 @@ extern int Port_MenuClipMoving(const char *name, int x, int top);
 extern int Port_MenuFree(int on);
 static int gPortFlashMeasure;  /* FlashDraw_Quad only measures (gPortFlashBox: the leftmost and rightmost x) */
 static float gPortFlashBox[2];
+#include "port_render_markers.h"
+static const void *sPortraitFade[2];
+static u64 sPortraitPrim;
+void Flash_PortPortraits(const void *a,const void *b){sPortraitFade[0]=a;sPortraitFade[1]=b;}
+
 extern int Port_MenuPart(int part);
 #endif
 #include "sys/gfxm_b_b.h"
@@ -766,6 +771,9 @@ u64 *FlashDraw_PutSprite(u64 *p, FlashQuad *q, u64 tex0) {
     p += 2;
     p[0] = tex0;
     p[1] = 0x154;
+#ifdef PORT
+    p[1] |= sPortraitPrim;
+#endif
     p += 2;
     uv[0] = q->uv.u0 + 1;
     uv[2] = q->uv.u1 - 1;
@@ -961,7 +969,16 @@ void FlashDraw_Quad(FlashTex *tex, FlashQuad *q) {
     }
     p[1] = 8;
     p += 2;
+#ifdef PORT
+    /* Mark only the large portraits, never their roster icons or labels.
+       The renderer fades the opaque outside cut, using the original alpha. */
+    sPortraitPrim = tex && tex == sPortraitFade[0] ? PORT_PRIM_PORTRAIT_LEFT :
+                    tex && tex == sPortraitFade[1] ? PORT_PRIM_PORTRAIT_RIGHT : 0;
+#endif
     Dma_EndDirect(FlashDraw_PutSprite(p, q, tex0));
+#ifdef PORT
+    sPortraitPrim = 0;
+#endif
 }
 
 /* Brings a shape's quad to the screen: the shape's matrix and colour transform, then the owning sprite's drawing
@@ -1260,6 +1277,18 @@ void Flash_ClipSetCallbackC(Flash *flash, FlashRef *ref, void *fn, void *arg) {
     }
 }
 
+#ifdef PORT
+/* A port-owned menu sprite in place of a clip's baked picture. The original timeline,
+   transforms, visibility and fade still control the replacement. */
+void Flash_ClipSetCustomDraw(Flash *flash, FlashRef *ref, void *fn, void *arg) {
+    if(ref->index>=0) {
+        FlashClip *clip=&flash->clips->items[ref->index];
+        if(fn)clip->flags|=0x10;else clip->flags&=~0x10;
+        FlashClipList_SetDrawOver(flash->clips,ref,fn,arg);
+    }
+}
+#endif
+
 /* Sets or clears properties of a clip, one bit of `props` each: 1 playing, 2 visible, 4 flip x, 8 flip y,
    0x10 no screen offset, 0x20 additive, 0x40 subtractive, 0x80 masked, 0x100 mask writer, 0x200 repeat,
    0x400 keeps running while its parent is stopped. */
@@ -1493,6 +1522,21 @@ void FlashShape_Draw(FlashShape *shape, FlashProp *prop, Flash *flash) {
         quad.rgba[2] = (rec.rgba & 0xFF00) >> 8;
         quad.rgba[3] = rec.rgba & 0xFF;
         FlashDraw_TransformQuad(pq, &shape->mtx, &shape->cx, prop, flash->ofs);
+#ifdef PORT
+        if (rec.image == 23) {
+            extern int Port_TitleEventLogo(const void *flash);
+            if (Port_TitleEventLogo(flash)) {
+                extern int Port_MenusWide(void);
+                extern int Port_PageAspectMilli(void);
+                f32 scaleX = Port_MenusWide() ? 0.90f : 1200.0f / Port_PageAspectMilli();
+                s32 corner;
+                for (corner = 0; corner < 4; ++corner) {
+                    pq->pt[corner][0] = 256.0f + (pq->pt[corner][0] - 256.0f) * scaleX;
+                    pq->pt[corner][1] = pq->pt[corner][1] * 0.90f + 10.0f;
+                }
+            }
+        }
+#endif
         FlashDraw_Quad(tex, pq);
     }
 }

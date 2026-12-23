@@ -20,7 +20,7 @@
  *
  * Nothing here is game state: the game is only read (the glyph table Font_UploadTexture hands over), and what
  * this file keeps is on the renderer's side (not saved by a rollback, not in the desync checksum). Texture-pack
- * replacements take precedence. */
+ * replacements remain available; an explicitly selected font takes precedence on identified text. */
 #include "menu_text.h"
 #include "menu_labels.h"
 #include "ui_text_extract.h" /* UiText_EuropeanOnStartup */
@@ -1052,7 +1052,7 @@ void MenuText_SetBattleFont(int choice) {
 void MenuText_SetBattleFontId(int id) {
     pthread_mutex_lock(&sLock);
     set_battle_font(font_by_id(id));
-    sWantedBattleId = sMake != 0 && sBattleChoice == 0 ? id : 0;
+    sWantedBattleId = (sMake != 0 || sBootAwaitLanguage) && sBattleChoice == 0 ? id : 0;
     pthread_mutex_unlock(&sLock);
 }
 
@@ -1092,13 +1092,6 @@ int MenuText_FontIdToSave(void) {
 static void labels_take(void) {
     int id = sWantedId;
     int battleId = sWantedBattleId;
-    if(getenv("BT4_PTBR_ROOT")){
-        int i;
-        for(i=0;i<sFontCount;i++){
-            if(!id&&sFonts[i].uses[FONT_MENU])id=sFonts[i].id;
-            if(!battleId&&sFonts[i].uses[FONT_BATTLE])battleId=sFonts[i].id;
-        }
-    }
     sMake = 0;
     sWantedId = 0;
     sWantedBattleId = 0;
@@ -1235,10 +1228,11 @@ void MenuText_BootLanguageChosen(void) {
     }
     __atomic_store_n(&sBootAwaitLanguage, 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&sLock);
+    /* Choosing a language must not discard the user's explicit font choices.
+       Original (zero) remains the default for every language, including PT-BR. */
     MenuText_SetFontId(Port_Setting("menu_font_id", 0));
-    if(getenv("BT4_PTBR_ROOT")&&Port_Setting("menu_font_id",0)==0)MenuText_SetFontId(MenuText_FirstFontId(MENU_TEXT_MENU));
     MenuText_SetBattleFontId(Port_Setting("battle_font_id", 0));
-    if(getenv("BT4_PTBR_ROOT")&&Port_Setting("battle_font_id",0)==0)MenuText_SetBattleFontId(MenuText_FirstFontId(MENU_TEXT_BATTLE));
+    MenuText_SetSharedFontId(Port_Setting("text_font_id", 0));
 }
 
 /* Decode strictly, skipping characters absent from the selected font. Malformed UTF-8 keeps the original row. */
@@ -2008,6 +2002,26 @@ static SharedSheet *shared_sheet(int tbp, int cbp) {
     return NULL;
 }
 
+/* Called only for new textures. Decode the original when a selected font may
+   replace it; an HD pack stays in use if the actual glyph/label render fails. */
+int MenuText_IsSharedTexture(int tbp, int cbp) {
+    int result;
+    pthread_mutex_lock(&sLock);
+    result = shared_sheet(tbp, cbp) != NULL;
+    pthread_mutex_unlock(&sLock);
+    return result;
+}
+
+int MenuText_WantsTexture(int width, int height, int indexed, int tbp, int cbp) {
+    int result;
+    if (!sFontChoice && !sBattleChoice && !sSharedChoice) return 0;
+    pthread_mutex_lock(&sLock);
+    result = (sSharedChoice && shared_sheet(tbp, cbp) != NULL) ||
+             (indexed && (sFontChoice || sBattleChoice) && label_size(width, height));
+    pthread_mutex_unlock(&sLock);
+    return result;
+}
+
 /* What of the settings here a decoded texture depends on, for the renderer's texture cache. A new catalog also
    changes the key so Battle artwork decoded before the catalog was ready can be identified on its next draw. */
 uint32_t MenuText_TexKey(int width, int height, int indexed, int tbp, int cbp, int scale) {
@@ -2241,6 +2255,17 @@ int MenuText_MapGlyph(int tbp, int cbp, int width, int height,
 static Face sLineFace[2];
 static int sLineChoice[2];       /* the font in sLineFace (0: none) */
 static uint32_t sLineGeneration; /* changes when one of the two changes */
+static Face sOnlineLineFace[2];
+static int sOnlineLineAttempted, sOnlineLineFonts;
+
+void MenuText_OnlineFontScope(int enabled) {
+    pthread_mutex_lock(&sLock);
+    if (sOnlineLineFonts != (enabled != 0)) {
+        sOnlineLineFonts = enabled != 0;
+        ++sLineGeneration;
+    }
+    pthread_mutex_unlock(&sLock);
+}
 
 static int line_choice(int kind) {
     int choice = kind == 0 ? sFontChoice : sSharedChoice, i;
@@ -2260,6 +2285,19 @@ static int line_choice(int kind) {
 /* (with the lock held) */
 static Face *line_face(int kind) {
     int tries;
+    if (sOnlineLineFonts) {
+        if (!sOnlineLineAttempted) {
+            static const char *const paths[]={"dejavu/DejaVuSansCondensed-Bold.ttf","dejavu/DejaVuSansCondensed.ttf"};
+            char path[1400];
+            menu_text_fonts();
+            for (int i=0;i<2;++i) {
+                snprintf(path,sizeof(path),"%s/%s",sFontDir,paths[i]);
+                if (face_open(&sOnlineLineFace[i],path)) face_close(&sOnlineLineFace[i]);
+            }
+            sOnlineLineAttempted=1;
+        }
+        if (sOnlineLineFace[kind].data) return &sOnlineLineFace[kind];
+    }
     for (tries = 0; tries < 4; tries++) { /* (a font that cannot be used is taken off the list: the next one) */
         int choice = line_choice(kind);
         if (choice == sLineChoice[kind]) { break; }
@@ -2310,6 +2348,7 @@ static int line_layout(int kind, const char *text, int cap, int pad, uint8_t **o
         if (g == 0) { g = face_glyph(f, '?'); }
         if (g == 0) { continue; }
         if (prev != 0 && f->info.kern) { x += (float)face_kern(f, prev, g) * scale; }
+        if (count && sOnlineLineFonts) x += (float)cap * .019f;
         pen[count] = x;
         glyphs[count++] = g;
         stbtt_GetGlyphHMetrics(&f->info, g, &adv, &lsb);

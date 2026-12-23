@@ -17,7 +17,9 @@
 #include "../../third_party/voice/rtc/rtc.h"
 #define JSON_NOEXCEPTION
 #include "../../third_party/voice/json.hpp"
-#ifdef _WIN32
+#if defined(BT4_PS5_BUILD)
+#include "voice_transport_disabled.inc"
+#elif defined(_WIN32)
 #include "voice_transport.inc"
 #else
 #include "voice_transport_curl.inc"

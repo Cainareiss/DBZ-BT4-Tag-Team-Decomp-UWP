@@ -11,7 +11,7 @@
    pixels at SCALE times the PS2's resolution, about 9 MB of video memory each at 1x, 36 MB at 2x, 144 MB at
    4x; a fight uses 7 to 16 of them. Shared: the capture scales coordinates with it, the back ends size
    their attachments with it. */
-extern int gsScale;
+extern float gsScale;
 #define SCALE gsScale
 #define GS_W 1024
 #define GS_H 1024
@@ -66,6 +66,16 @@ typedef struct GsTarget {
    back end replays the list by rebuilding its passes around the current target and calling the pipeline. */
 extern float gsZMax; /* gs_draw.c */
 
+/* An energy light of the frame (gs_draw.c light_add, a script mod's bt3.look energy_light): where on the screen (GS
+   pixels), how far it reaches, its depth (the game's / 65536) and colour, how strong. The grade pass (native effect
+   6, shaders/grade.frag) lights what is round it. A frame's lights are a set of their own, so a back end drawing an
+   earlier frame reads that frame's. */
+#define GS_LIGHTS 16
+#define GS_LIGHT_SETS 8
+typedef struct GsLight { float x, y, rad, z, r, g, b, w; } GsLight;
+extern GsLight gsGradeLights[GS_LIGHT_SETS][GS_LIGHTS];
+extern int gsGradeLightCount[GS_LIGHT_SETS];
+
 typedef struct GsDraw {
     uint32_t object; /* display-list actor/model identity; presentation only */
     uint32_t hud; /* 0 outside the HUD, otherwise 1 + its 2D anchor */
@@ -85,6 +95,7 @@ typedef struct GsDraw {
     float rect[4];  /* a frame buffer as texture: the part of it the GS would address (u0, v0, u1, v1 in its uv);
                        a texture pack's replacement drawn as 2D art: the piece's own rectangle of the sheet */
     float orig[4];  /* a texture pack's replacement: xy = the original texture's size in texels, z = its largest alpha */
+    float portrait[2]; /* outer screen edge and signed fade width; zero width outside portraits */
     float blendc;
     int scissor[4]; /* x, y, width, height, at SCALE */
     int wall;       /* triangles of the wall at the edge of the map (gs_draw.c, Port_WallMesh): in-between pictures draw it anew */
@@ -115,7 +126,7 @@ extern GsTarget gsTargets[MAX_TARGETS];
 extern int gsTargetCount;
 extern int gsTexCount;          /* textures in the shared decode cache */
 extern GsTex gsWhite;           /* the back end's 1x1 white texture */
-extern int gsPendingScale;      /* the user asked for a new SCALE: applied between two frames */
+extern float gsPendingScale;      /* the user asked for a new SCALE: applied between two frames */
 extern unsigned gsFxOff;        /* effects the user can switch off (BT3_FX_OFF, or F1..F5 while running) */
 extern int gsGlowPercent, gsGlarePercent, gsSharpBlur;
 extern int gsAnchor;            /* widescreen: which part of the screen the 2D pieces being drawn belong to */

@@ -2,6 +2,7 @@
    from the render thread (gs/ui.cpp). gs/net.c uses the online gate while an update is ready. */
 #ifndef PORT_NET_UPDATE_H
 #define PORT_NET_UPDATE_H
+#include <stddef.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -31,13 +32,19 @@ typedef struct {
 } UpdateStatus;
 
 const char *Update_Version(void);          /* this build's full number */
-void Update_Cleanup(void);                 /* at start: the files the last update left (*.old) go */
+void Update_Cleanup(void);                 /* at start: remove the updater's recorded backups */
 void Update_Check(void);                   /* asks GitHub once (in a thread of its own) */
+void Update_Recheck(void);                 /* manual retry; leaves an active download/install alone */
 void Update_Status(UpdateStatus *out);
 const char *Update_Notes(void);            /* the release's notes (its body on GitHub), "" if none */
+void Update_NotesFor(const char *locale,char *out,size_t size); /* bounded localized release summary */
 void Update_Download(void);                /* downloads the verified release in a thread */
 void Update_Install(void);                 /* swaps files in a thread -> UPD_INSTALLED or UPD_FAILED */
+int Update_StartTextureMaintenance(int locale); /* caller must be in an offline menu; 1: close this game */
 int Update_Relaunch(void);                 /* UPD_INSTALLED: starts the new version (the caller then exits); 0 failed */
+int Update_FetchOnlineRoute(char *out,size_t capacity); /* background caller, fixed signed-authority URL */
+void Update_SetOnlineRequired(int required);
+int Update_OnlineRequired(void);
 int Update_BlocksOnline(void);             /* an update is under way: no new online session until it is installed */
 const char *Update_OnlineNote(void);       /* ... the line that says so (English) */
 /* What happened to the update installed before this start (read once): 0 none, 1 this is it (`version`). */

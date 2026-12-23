@@ -1,4 +1,5 @@
 #include "common.h"
+#include "hud_placement.h"
 #include "battle/hud_c.h"
 #include "battle/battle.h"
 #include "sys/randf.h"
@@ -94,6 +95,18 @@ typedef struct HudCObj {
 
 /* 0x2FEB58: this object's .sdata word (the notice / prompt / timer pointers of hud_e*.c follow it). */
 HudCombo *gHudCombo = NULL;
+#ifdef BT4_TAG_TEAM_EXPANDED
+/* Actual visible notification areas, for the Tag target label's placement. */
+s32 HudCombo_TagOccupied(void){
+    s32 bits=0;
+    if(!gHudCombo)return 0;
+    if(gHudCombo->hitState[0]<HUD_COMBO_ST_OFF||gHudCombo->dmgState[0]<HUD_COMBO_ST_OFF||
+       (gHudCombo->msgState[0]>=0&&gHudCombo->msgState[0]<4))bits|=1;
+    if(gHudCombo->textAlpha[0]>0)bits|=2;
+    if(gHudCombo->textAlpha[1]>0)bits|=4;
+    return bits;
+}
+#endif
 
 extern void *memset(void *dst, s32 c, u32 n);
 extern void Vu0Cur_StoreMtx(f32 (*m)[4]);
@@ -627,8 +640,16 @@ void HudCombo_SelectSide(s32 side) {
 #endif
 }
 
+#ifdef PORT
+/* PC only: what the HUD is given, for HUDs drawn by the port (port/src/fight_panels.c Port_HudFeed: the script mods).
+   Presentation: nothing returns. */
+extern void Port_HudFeed(s32 kind, s32 side, s32 a, s32 b);
+#endif
 /* Starts message picture `message` (0..4) on a side. */
 void HudCombo_SetMessage(s32 side, s32 message) {
+#ifdef PORT
+    Port_HudFeed(5, side, message, 0);
+#endif
     gHudCombo->msgState[side] = 0;
     gHudCombo->msg[side] = message;
 }
@@ -645,6 +666,9 @@ void HudCombo_SetText(s32 side, s32 text) {
 void HudCombo_SetDamage(s32 side, s32 damage, s32 isNew) {
     HudCombo *w; /* the original reads gHudCombo once in front of the test and again (as written here) after it */
     f32 seconds;
+#ifdef PORT
+    Port_HudFeed(4, side, damage, isNew);
+#endif
 
     if (damage > HUD_COMBO_DAMAGE_MAX) {
         damage = HUD_COMBO_DAMAGE_MAX;
@@ -685,6 +709,9 @@ void HudCombo_SetDamage(s32 side, s32 damage, s32 isNew) {
 /* Gives the side's hit count. Below 2 the counter slides out; a count lower than the one on show slides it in
    anew, a higher one pops the digits. */
 void HudCombo_SetHits(s32 side, u32 hits) {
+#ifdef PORT
+    Port_HudFeed(3, side, (s32)hits, 0);
+#endif
     gHudCombo->hitsRaw[side] = hits;
     if (hits > HUD_COMBO_HITS_MAX) {
         hits = HUD_COMBO_HITS_MAX;
@@ -735,7 +762,16 @@ void HudCombo_DrawText(void) {
             Port_GsMarker(HUD_SCR(side) ? PORT_2D_RIGHT : PORT_2D_LEFT);
 #endif
             BtlMenu_SetScript2(BtlCtrl_GetObj(side)->skillScript);
-            BtlText_DrawEntryName(pos[0], pos[1], gHudCombo->text[side], HUD_SCR(side), alpha); /* (the 4th: left or right aligned) */
+            {
+                s32 x=pos[0],y=pos[1],align=HUD_SCR(side);
+#ifdef BT4_TAG_TEAM_EXPANDED
+                extern s32 TagBattle_Active(void),Battle_IsSplitScreen(void),Port_ModernHudActive(void);
+                if(TagBattle_Active()&&!Battle_IsSplitScreen()&&Port_ModernHudActive()){
+                    x=120;y=111+side*19;align=0;Port_GsMarker(PORT_2D_LEFT);
+                }
+#endif
+                HudPlaceDraw(HUD_PLACE_COMBO_1+side, BtlText_DrawEntryName(x,y,gHudCombo->text[side],align,alpha));
+            }
         }
     }
 }

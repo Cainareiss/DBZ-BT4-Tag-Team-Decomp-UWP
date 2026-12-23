@@ -2,8 +2,8 @@
  * The decoder for the game's two movies (DATA/ZS3USOP.PSS, the opening, and ZS3USED.PSS, the ending).
  *
  * They are MPEG-2 program streams with one video stream (the sound is a separate ADX file) made for the PS2's
- * picture decoder: every picture is an intra picture (no motion prediction), 512 x 448, 4:2:0, progressive, frame
- * pictures. That is all this decodes: an MPEG-2 video decoder for intra pictures (ISO/IEC 13818-2), about a
+ * picture decoder: every picture is an intra picture (no motion prediction), 512 x 448, 4:2:0, frame
+ * pictures (the ending flags an interlaced sequence). That is all this decodes: an MPEG-2 video decoder for intra pictures (ISO/IEC 13818-2), about a
  * tenth of a full one. Measured over both files: 2,810 and 4,200 pictures, all of type I, all with
  * intra_dc_precision 0, q_scale_type 1, intra_vlc_format 1, zigzag scan, the default quantiser matrix; the other
  * values of those options are implemented as the standard gives them but have never met a stream here.
@@ -24,6 +24,21 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef BT4_PS5_BUILD
+/* Private native MPEG extension parser. Kept opaque here so its PS2 IPU
+ * compatibility state cannot be mistaken for a hardware register block. */
+typedef struct MpegCompatState MpegCompatState;
+extern MpegCompatState *MpegCompat_Create(void);
+extern void MpegCompat_Destroy(MpegCompatState *);
+extern void MpegCompat_ResetSequence(MpegCompatState *);
+extern void MpegCompat_ReportError(const char *);
+extern int MpegCompat_ParseExtension(MpegCompatState *, const uint8_t *, size_t);
+extern int MpegCompat_GetSequence(const MpegCompatState *, int *, int *, int *, int *);
+extern int MpegCompat_GetDisplay(const MpegCompatState *, int *);
+extern int MpegCompat_GetPictureCoding(const MpegCompatState *, int *, int *, int *, int *, int *, int *);
+extern const uint8_t *MpegCompat_GetMatrix(const MpegCompatState *, unsigned);
+#endif
+
 typedef struct Mpeg2 {
     FILE *fp;
     /* the video elementary stream, as far as it has been taken out of the file */
@@ -42,6 +57,10 @@ typedef struct Mpeg2 {
     int pictureType, dcPrecision, qScaleType, intraVlc, altScan, pictureStructure, framePredFrameDct;
     uint8_t *y, *cb, *cr;
     int havePicture;
+#ifdef BT4_PS5_BUILD
+    MpegCompatState *compat;
+    int baseWidth, baseHeight, extensionError;
+#endif
 } Mpeg2;
 
 /* ---- tables of the standard ---- */
@@ -372,11 +391,17 @@ static void slice(Mpeg2 *m, int row) {
             code = (int)get(m, 5);
             qscale = m->qScaleType ? kNonLinearScale[code] : code * 2;
         }
-        if (!m->framePredFrameDct) {
-            skip(m, 1); /* dct_type: frame or field DCT. Field DCT is not handled (never present here) */
-        }
+        /* In a frame picture, field DCT stores blocks 0/1 on even
+         * luminance lines and blocks 2/3 on odd lines. For 4:2:0 the
+         * chroma blocks remain in frame order. */
+        int fieldDct = m->framePredFrameDct ? 0 : (int)get(m, 1);
+        int lumaStride = m->mbw * 16;
+        uint8_t *luma = m->y + row * 16 * lumaStride + mbx * 16;
         for (k = 0; k < 4; k++) {
-            if (!block(m, 0, &dc[0], qscale, m->y + (row * 16 + (k >> 1) * 8) * m->mbw * 16 + mbx * 16 + (k & 1) * 8, m->mbw * 16)) {
+            int yoff = fieldDct ? (k >> 1) : (k >> 1) * 8;
+            int blockStride = fieldDct ? lumaStride * 2 : lumaStride;
+            if (!block(m, 0, &dc[0], qscale,
+                       luma + yoff * lumaStride + (k & 1) * 8, blockStride)) {
                 return;
             }
         }
@@ -393,6 +418,11 @@ static void slice(Mpeg2 *m, int row) {
 /* ---- headers ---- */
 static void sequence_header(Mpeg2 *m) {
     int i, w = (int)get(m, 12), h = (int)get(m, 12);
+#ifdef BT4_PS5_BUILD
+    MpegCompat_ResetSequence(m->compat);
+    m->baseWidth = w;
+    m->baseHeight = h;
+#endif
 
     skip(m, 4 + 4 + 18 + 1 + 10 + 1); /* aspect, frame rate, bit rate, marker, buffer size, constrained flag */
     if (get(m, 1)) {
@@ -423,6 +453,78 @@ static void sequence_header(Mpeg2 *m) {
 }
 
 static void extension(Mpeg2 *m) {
+#ifdef BT4_PS5_BUILD
+    int id, width_ext, height_ext, chroma;
+    int dc_precision, picture_structure, frame_pred, q_scale, intra_vlc, alt_scan;
+    int matrix_coefficient;
+    const uint8_t *matrix;
+
+    if (!m->compat || m->p >= m->end) {
+        MpegCompat_ReportError("empty MPEG extension");
+        m->extensionError = 1;
+        return;
+    }
+    id = m->p[0] >> 4;
+    if (MpegCompat_ParseExtension(m->compat, m->p, (size_t)(m->end - m->p)) < 0) {
+        m->extensionError = 1;
+        return;
+    }
+
+    if (id == 1 && MpegCompat_GetSequence(m->compat, &width_ext,
+                                           &height_ext, NULL, &chroma)) {
+        int w = (width_ext << 12) | m->baseWidth;
+        int h = (height_ext << 12) | m->baseHeight;
+        if (chroma != 1 || w <= 0 || h <= 0 ||
+            w > 4096 || h > 4096) {
+            MpegCompat_ReportError("unsupported MPEG sequence dimensions or chroma format");
+            m->extensionError = 1;
+            return;
+        }
+        if (w != m->width || h != m->height) {
+            int mbw = (w + 15) / 16, mbh = (h + 15) / 16;
+            uint8_t *planes = calloc((size_t)mbw * mbh, 384);
+            if (!planes) {
+                MpegCompat_ReportError("cannot allocate MPEG sequence planes");
+                m->extensionError = 1;
+                return;
+            }
+            free(m->y);
+            m->y = planes;
+            m->width = w;
+            m->height = h;
+            m->mbw = mbw;
+            m->mbh = mbh;
+            m->cb = planes + (size_t)mbw * mbh * 256;
+            m->cr = m->cb + (size_t)mbw * mbh * 64;
+            memset(m->cb, 128, (size_t)mbw * mbh * 128);
+        }
+    } else if (id == 2 && MpegCompat_GetDisplay(m->compat, &matrix_coefficient)) {
+        /* The converter below is BT.601. SMPTE 170M and BT.470 BG share
+         * these coefficients; a different explicit matrix needs a converter. */
+        if (matrix_coefficient != -1 && matrix_coefficient != 5 &&
+            matrix_coefficient != 6) {
+            MpegCompat_ReportError("unsupported MPEG color matrix");
+            m->extensionError = 1;
+        }
+    } else if (id == 3) {
+        matrix = MpegCompat_GetMatrix(m->compat, 0);
+        if (matrix) memcpy(m->intraMatrix, matrix, 64);
+    } else if (id == 8 && MpegCompat_GetPictureCoding(m->compat, &dc_precision,
+                                                       &picture_structure, &frame_pred,
+                                                       &q_scale, &intra_vlc, &alt_scan)) {
+        if (picture_structure != 3) {
+            MpegCompat_ReportError("field-picture MPEG decoding is unsupported");
+            m->extensionError = 1;
+            return;
+        }
+        m->dcPrecision = dc_precision;
+        m->pictureStructure = picture_structure;
+        m->framePredFrameDct = frame_pred;
+        m->qScaleType = q_scale;
+        m->intraVlc = intra_vlc;
+        m->altScan = alt_scan;
+    }
+#else
     int id = (int)get(m, 4), i;
 
     if (id == 8) { /* picture coding extension */
@@ -442,6 +544,7 @@ static void extension(Mpeg2 *m) {
             }
         }
     }
+#endif
 }
 
 /* Decodes the unit [p, end): everything from one picture start code up to the next. */
@@ -465,6 +568,9 @@ static void decode_unit(Mpeg2 *m, const uint8_t *p, const uint8_t *end) {
             sequence_header(m);
         } else if (code == 0xB5) {
             extension(m);
+#ifdef BT4_PS5_BUILD
+            if (m->extensionError) return;
+#endif
         } else if (code == 0x00) {
             skip(m, 10); /* temporal_reference */
             m->pictureType = (int)get(m, 3);
@@ -552,6 +658,18 @@ Mpeg2 *Mpeg2_Open(const char *path) {
         vlc_init();
     }
     m = calloc(1, sizeof(Mpeg2));
+    if (!m) {
+        fclose(fp);
+        return NULL;
+    }
+#ifdef BT4_PS5_BUILD
+    m->compat = MpegCompat_Create();
+    if (!m->compat) {
+        fclose(fp);
+        free(m);
+        return NULL;
+    }
+#endif
     m->fp = fp;
     return m;
 }
@@ -561,6 +679,9 @@ void Mpeg2_Close(Mpeg2 *m) {
         fclose(m->fp);
         free(m->es);
         free(m->y);
+#ifdef BT4_PS5_BUILD
+        MpegCompat_Destroy(m->compat);
+#endif
         free(m);
     }
 }
@@ -601,6 +722,9 @@ static int next_planes(Mpeg2 *m) {
     }
     m->havePicture = 0;
     decode_unit(m, m->es, m->es + second);
+#ifdef BT4_PS5_BUILD
+    if (m->extensionError) return 0;
+#endif
     memmove(m->es, m->es + second, m->esSize - (size_t)second);
     m->esSize -= (size_t)second;
     return m->y != NULL;

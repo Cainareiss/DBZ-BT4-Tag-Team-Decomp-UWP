@@ -10,14 +10,16 @@
     BT3_CC=mac64     64-bit macOS on Apple Silicon (arm64)      -> port/build/bt3_mac
                      Homebrew's LLVM (`brew install llvm`; BT3_LLVM names another bin/ folder): Apple's clang drops
                      the 4-byte pointers on arm64. The game's addresses are offsets in a 4 GB window instead of
-                     low addresses (macOS keeps the low 4 GB unmapped): see docs/port/macos_plan.md."""
+                     low addresses (macOS keeps the low 4 GB unmapped): see docs/port/macos_plan.md.
+    BT3_CC=ps5       native x86-64 Prospero title               -> port/build/bt3_ps5"""
 import os, pathlib, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 VARIANT = os.environ.get("BT3_CC", "gcc")
 WIN = VARIANT == "win64"
 MAC = VARIANT == "mac64"
-BITS64 = VARIANT in ("clang64", "win64", "mac64")
+PS5 = VARIANT == "ps5"
+BITS64 = VARIANT in ("clang64", "win64", "mac64", "ps5")
 ON_WINDOWS = os.name == "nt" or sys.platform in ("msys", "cygwin")
 PREFIX = "x86_64-w64-mingw32-" if WIN and not ON_WINDOWS else ""
 MAC_TRIPLE = "arm64-apple-macos11"
@@ -30,11 +32,16 @@ def llvm(tool):
 def mac_sdk():
     return subprocess.run(["xcrun", "--show-sdk-path"], capture_output=True, text=True).stdout.strip()
 
-CLANG_TARGET = ["--target=x86_64-w64-mingw32"] if WIN else [f"--target={MAC_TRIPLE}", "-isysroot", mac_sdk()] if MAC else []
+PS5_SDK = pathlib.Path(os.environ.get("PS5_PAYLOAD_SDK", ROOT / "port/build/ps5-sdk"))
+CLANG_TARGET = (["--target=x86_64-w64-mingw32"] if WIN else
+                [f"--target={MAC_TRIPLE}", "-isysroot", mac_sdk()] if MAC else
+                ["--target=x86_64-sie-ps5", "-isysroot", str(PS5_SDK),
+                 "-isystem", str(PS5_SDK / "target/include/c++/v1"),
+                 "-isystem", str(PS5_SDK / "target/include")] if PS5 else [])
 OBJ = ROOT / ("port/build/obj" if VARIANT == "gcc" else "port/build/obj_" + VARIANT)
 DATA = ROOT / ("port/build/obj_data" if not BITS64 else "port/build/obj_data_win64" if WIN else
-               "port/build/obj_data_mac64" if MAC else "port/build/obj_data64")
-EXE = ROOT / "port/build" / {"gcc": "bt3", "clang64": "bt3_64", "win64": "bt3.exe", "mac64": "bt3_mac"}.get(VARIANT, "bt3_" + VARIANT)
+               "port/build/obj_data_mac64" if MAC else "port/build/obj_data_ps5" if PS5 else "port/build/obj_data64")
+EXE = ROOT / "port/build" / {"gcc": "bt3", "clang64": "bt3_64", "win64": "bt3.exe", "mac64": "bt3_mac", "ps5": "bt3_ps5"}.get(VARIANT, "bt3_" + VARIANT)
 
 def sdl3():
     """The folder with SDL3's include/ and lib/ for the Windows build, or None when the compiler finds it itself."""

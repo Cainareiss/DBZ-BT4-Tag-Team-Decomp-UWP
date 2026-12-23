@@ -22,13 +22,12 @@
  *           own files are never written, even if a zip had them (user_file: saves, settings, gamedata, mods, texture
  *           packs, songs, stages, logs...); fonts/fonts.tsv takes the new list with the player's own lines added
  *           back. A failure here: the .new files go, nothing else was touched.
- *        b. each file in place is renamed to <name>.old and its .new to its name. A running program and its loaded
+ *        b. each file in place is moved to a rollback file inside update/ and its .new takes its name. A running program and its loaded
  *           libraries can be renamed (Windows does not let them be written or deleted, but renamed, yes): that is
  *           the trick that lets the game replace itself. A failure here: every swap done so far is undone (the
- *           .old back to its name), and the old version goes on as it was.
+ *           backups back to their names), and the old version goes on as it was.
  *      Then update/result.txt says the new number, the new program is started and this one closes. The new one reports
- *      its installed version and removes the .old files (Update_Cleanup, by the list in update/cleanup.txt).
- *      Nothing is ever deleted but those .old files and the update's own downloads.
+ *      its installed version and removes the rollback files (Update_Cleanup, by the list in update/cleanup.txt).
  *
  * HTTPS as the rest of the port has it (gs/net_match.c): WinHTTP on Windows, the system's curl library on Linux, and
  * failing those the `curl` program (BT3_MATCH_CURL=1 asks for the program).
@@ -48,9 +47,11 @@
 #include <unistd.h>
 #endif
 #include "net_update.h"
+#include "update_notes.h"
 #include "update_sign.h"
 #include "port_version.h" /* internal bridge/canonical update identifier */
 #include "../../include/bt4_version.h"
+#include "../../include/bt4_texture_update.h"
 #include "../port_release.h"
 #include "../update_key.h"
 
@@ -391,6 +392,16 @@ static int http_get(const char *url, int json, const char *path, char **mem, siz
     return ok;
 }
 
+/* The signaling worker verifies the signed envelope before using it. This
+   fixed URL cannot redirect the client to an arbitrary matchmaking endpoint. */
+int Update_FetchOnlineRoute(char *out,size_t capacity) {
+    char *body=NULL;size_t bytes=0;int ok;
+    if(!out||capacity<2)return 0;
+    ok=http_get("https://raw.githubusercontent.com/NauTaro/DBZ-BT4-Tag-Team-Decomp/online-routing/policy.json",0,NULL,&body,&bytes,8192);
+    if(ok && bytes<capacity){memcpy(out,body,bytes);out[bytes]=0;}else ok=0;
+    SDL_free(body);return ok;
+}
+
 /* ---- just enough JSON for GitHub's answer ---- */
 static const char *js_ws(const char *p) {
     while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') {
@@ -652,9 +663,8 @@ static int SDLCALL check_thread(void *arg) {
     (void)arg;
     SDL_snprintf(url, sizeof(url), "%s/repos/" PORT_UPDATE_REPO "/releases/latest", api_base());
     if (!http_get(url, 1, NULL, &json, &len, JSON_MAX) || !js_string(js_get(json, "tag_name"), tag, sizeof(tag))) {
-        fprintf(stderr, "bt3: update check: no answer\n");
         SDL_free(json);
-        SDL_SetAtomicInt(&sU.state, UPD_NONE);
+        fail("Could not check for updates. Check your connection and try again.");
         return 0;
     }
     cmp = UpdateVer_Compare(PORT_VERSION, tag);
@@ -719,25 +729,37 @@ static void folders(void) {
     }
 }
 
-void Update_Check(void) {
+static void check_start(int manual) {
     SDL_Thread *t;
-    if (SDL_GetAtomicInt(&sU.state) != UPD_IDLE) {
+    int st = SDL_GetAtomicInt(&sU.state);
+    if ((st != UPD_IDLE && !(manual && (st == UPD_NONE || st == UPD_FAILED))) ||
+        SDL_GetAtomicInt(&sU.busy) || !SDL_CompareAndSwapAtomicInt(&sU.state, st, UPD_CHECKING)) {
         return;
     }
     folders();
+    lock();
+    sU.latest[0] = sU.page[0] = sU.why[0] = sU.cannot[0] = '\0';
+    sU.canInstall = 0;
+    SDL_zero(sU.zip);
+    SDL_zero(sU.sig);
+    SDL_free(sU.notes);
+    sU.notes = NULL;
+    unlock();
     if (UpdateVer_Compare(PORT_VERSION, PORT_VERSION) == -2) { /* a "dev" build: nothing to compare with */
         fprintf(stderr, "bt3: update check: this is a development build (%s): no updates are offered\n", PORT_VERSION);
         SDL_SetAtomicInt(&sU.state, UPD_NONE);
         return;
     }
-    SDL_SetAtomicInt(&sU.state, UPD_CHECKING);
     t = SDL_CreateThread(check_thread, "bt3-update", NULL);
     if (t == NULL) {
-        SDL_SetAtomicInt(&sU.state, UPD_NONE);
+        fail("Could not check for updates. Check your connection and try again.");
     } else {
         SDL_DetachThread(t);
     }
 }
+
+void Update_Check(void) { check_start(0); }
+void Update_Recheck(void) { check_start(1); }
 
 /* ---- the download and its checks ---- */
 static int SDLCALL download_thread(void *arg) {
@@ -829,6 +851,13 @@ void Update_Download(void) {
 void Update_Status(UpdateStatus *out) {
     memset(out, 0, sizeof(*out));
     out->current = BT4_DISPLAY_VERSION;
+    /* Hidden UI-only fixture. The real state stays idle, so this cannot swap
+       files or relaunch even if the preview button is activated. */
+    if(getenv("BT4_RENDER_TEST")&&getenv("BT4_UPDATE_NOTICE_TEST")){
+        out->state=UPD_READY;out->canInstall=1;
+        SDL_strlcpy(out->latest,BT4_DISPLAY_VERSION,sizeof(out->latest));
+        return;
+    }
     out->state = SDL_GetAtomicInt(&sU.state);
     if (out->state < UPD_AVAILABLE) {
         return;
@@ -858,12 +887,32 @@ const char *Update_Notes(void) {
     return sU.notes != NULL ? sU.notes : "";
 }
 
+void Update_NotesFor(const char *locale,char *out,size_t size) {
+    if(getenv("BT4_RENDER_TEST")&&getenv("BT4_UPDATE_NOTICE_TEST")){
+        size_t n;
+        const char *file=getenv("BT4_UPDATE_NOTES_FILE");
+        char *body=file?(char*)SDL_LoadFile(file,&n):NULL;
+        UpdNotes_Select(body,locale,out,size);SDL_free(body);return;
+    }
+    lock();
+    UpdNotes_Select(sU.notes,locale,out,size);
+    unlock();
+}
+
+static SDL_AtomicInt sOnlineRequired;
+int Update_OnlineRequired(void){return SDL_GetAtomicInt(&sOnlineRequired)!=0;}
+void Update_SetOnlineRequired(int required){
+    int previous=SDL_SetAtomicInt(&sOnlineRequired,required!=0);
+    if(required && !previous)Update_Recheck();
+}
+
 int Update_BlocksOnline(void) {
     int st = SDL_GetAtomicInt(&sU.state);
-    return st == UPD_DOWNLOADING || st == UPD_VERIFYING || st == UPD_READY || st == UPD_INSTALLING || st == UPD_INSTALLED;
+    return Update_OnlineRequired() || st == UPD_DOWNLOADING || st == UPD_VERIFYING || st == UPD_READY || st == UPD_INSTALLING || st == UPD_INSTALLED;
 }
 
 const char *Update_OnlineNote(void) {
+    if(Update_OnlineRequired())return "A game update is required for online play. Return to a menu to download it and restart.";
     return SDL_GetAtomicInt(&sU.state) >= UPD_READY ? "An update is ready: online play resumes after it installs at the main menu."
                                                      : "An update is downloading: new online sessions are paused until it is verified.";
 }
@@ -877,14 +926,14 @@ static int user_file(const char *rel) {
         "saves/",       /* the memory cards */
         "gamedata/",    /* the game's data unpacked from the player's disc; its mods/, the menu text made from the disc,
                            the translations copied there and edited */
-        "mods/",        /* (mods kept beside the folder by some players) */
+        "mods/",        /* the script mods (gs/mods.c), and file mods kept beside the folder by some players */
         "update/",      /* the update's own folder */
         "bars/",        /* bars/faces.txt: the player's own faces of the fight panels */
         "net_session/", /* what an online session leaves for the next start */
         "screenshots/", "replays/", "shots/",
     };
     static const char *const files[] = {
-        "bt3_settings.txt", "bt3_pipelines.txt", "online_name.txt", "zdump.bin", "a11y_log.txt", "a11y_untranslated.txt",
+        "bt3_settings.txt", "bt3_mods.txt", "bt3_pipelines.txt", "online_name.txt", "zdump.bin", "a11y_log.txt", "a11y_untranslated.txt",
         "prism.dll", "libprism.so", /* the screen reader's library, placed there by the player */
     };
     static const char *const own[] = {"textures/", "songs/", "stages/"}; /* packs, added songs and stages */
@@ -988,6 +1037,33 @@ static void path_of(char *out, size_t size, const char *rel, const char *suffix)
     SDL_snprintf(out, size, "%s%s%s", sU.root, rel, suffix);
 }
 
+static void rollback_name(char *out, size_t size, Uint64 transaction, int item) {
+    SDL_snprintf(out, size, "update/rollback-%016llx-%04d.bak", (unsigned long long)transaction, item);
+}
+
+static int is_rollback_name(const char *name) {
+    const char prefix[] = "update/rollback-";
+    size_t n = sizeof(prefix) - 1;
+    if (strlen(name) != n + 25 || strncmp(name, prefix, n) != 0) return 0;
+    name += n;
+    return strspn(name, "0123456789abcdef") == 16 && name[16] == '-' &&
+           strspn(name + 17, "0123456789") == 4 && strcmp(name + 21, ".bak") == 0;
+}
+
+/* The script mods that come with a release (port/tools/package.py, mods/<name>/...): a file of one the player does not
+   have yet is installed like the program's own; one they have, changed or not, stays theirs (user_file). So a new
+   example mod reaches a player who updates, and nothing of theirs is overwritten. (One the player deleted comes back,
+   switched off as every mod starts.) */
+static int new_bundled_mod(const char *rel) {
+    char path[1024];
+    SDL_PathInfo info;
+    if (strncmp(rel, "mods/", 5) != 0 || strchr(rel + 5, '/') == NULL) { /* (a mod's folder's files; not mods/README.txt) */
+        return 0;
+    }
+    path_of(path, sizeof(path), rel, "");
+    return !SDL_GetPathInfo(path, &info);
+}
+
 /* Folders a path needs, made; those made are listed in `made` (for undoing). */
 static int make_dirs(const char *rel, char (*made)[512], int *count, int max) {
     char part[512];
@@ -1031,17 +1107,19 @@ static int write_file(const char *path, const void *data, size_t size, unsigned 
     return ok;
 }
 
-static void undo(Item *items, int count, char (*made)[512], int madeCount) {
+static void undo(Item *items, int count, char (*made)[512], int madeCount, Uint64 transaction) {
     char path[1600], old[1600];
     int i;
     for (i = count - 1; i >= 0; i--) {
         path_of(path, sizeof(path), items[i].rel, "");
-        path_of(old, sizeof(old), items[i].rel, ".old");
+        char backup[64];
+        rollback_name(backup, sizeof(backup), transaction, i);
+        path_of(old, sizeof(old), backup, "");
         if (items[i].swapped) {
             if (items[i].existed) { /* the new file goes, the old one comes back */
                 SDL_RemovePath(path);
                 if (!SDL_RenamePath(old, path)) {
-                    fprintf(stderr, "bt3: update: could NOT put back %s (it is %s.old): %s\n", items[i].rel, items[i].rel, SDL_GetError());
+                    fprintf(stderr, "bt3: update: could NOT put back %s (backup at %s): %s\n", items[i].rel, backup, SDL_GetError());
                 }
             } else {
                 SDL_RemovePath(path); /* (a file the update had added) */
@@ -1064,6 +1142,7 @@ static int SDLCALL install_thread(void *arg) {
     char path[1600], other[1600], why[700] = "", hex[65];
     int count = 0, madeCount = 0, kept = 0, haveGame = 0, failAt = -1, i, n;
     size_t zipSize = 0;
+    const Uint64 transaction = SDL_GetPerformanceCounter();
     void *zipData;
     mz_zip_archive zip;
     SDL_IOStream *list;
@@ -1114,7 +1193,7 @@ static int SDLCALL install_thread(void *arg) {
         if (why[0] != '\0') {
             break;
         }
-        if (user_file(rel)) {
+        if (user_file(rel) && !new_bundled_mod(rel)) {
             fprintf(stderr, "bt3: update: kept yours (the archive has it, it is not written): %s\n", rel);
             kept++;
             continue;
@@ -1179,18 +1258,20 @@ static int SDLCALL install_thread(void *arg) {
     }
     mz_zip_reader_end(&zip);
     SDL_free(zipData);
-    /* b. the swap: <name> -> <name>.old, <name>.new -> <name> */
+    /* b. Keep rollback copies on the same volume, outside the game files. */
     for (i = 0; i < count && why[0] == '\0'; i++) {
         Item *it = &items[i];
         path_of(path, sizeof(path), it->rel, "");
-        path_of(other, sizeof(other), it->rel, ".old");
+        char backup[64];
+        rollback_name(backup, sizeof(backup), transaction, i);
+        path_of(other, sizeof(other), backup, "");
         if (i == failAt) {
             SDL_snprintf(why, sizeof(why), "%s could not be replaced (BT3_UPDATE_FAIL_AT, a test).", it->rel);
             break;
         }
         if (it->existed) {
-            SDL_RemovePath(other); /* (one left by an update before, if the cleanup could not take it) */
-            if (!SDL_RenamePath(path, other)) {
+            SDL_PathInfo info;
+            if (SDL_GetPathInfo(other, &info) || !SDL_RenamePath(path, other)) {
                 SDL_snprintf(why, sizeof(why), "%s could not be renamed (%s).", it->rel, SDL_GetError());
                 break;
             }
@@ -1204,18 +1285,21 @@ static int SDLCALL install_thread(void *arg) {
         it->staged = 0;
     }
     if (why[0] != '\0') {
-        undo(items, count, made, madeCount);
+        undo(items, count, made, madeCount, transaction);
         fprintf(stderr, "bt3: update: install failed, everything put back: %s\n", why);
         SDL_strlcat(why, " Everything was put back: this version goes on as it was.", sizeof(why));
         fail(why);
         return 0;
     }
-    /* done: the .old files to remove at the next start, and what to say then */
+    /* Remove unlocked backups now. The running Windows binaries are cleaned on restart. */
     SDL_snprintf(path, sizeof(path), "%scleanup.txt", sU.work);
     list = SDL_IOFromFile(path, "ab"); /* (SDL: the folder's path may have any letters; '\n' alone on every system) */
     for (i = 0; i < count; i++) {
-        if (items[i].existed && list != NULL) {
-            SDL_IOprintf(list, "%s.old\n", items[i].rel);
+        if (items[i].existed) {
+            char backup[64];
+            rollback_name(backup, sizeof(backup), transaction, i);
+            path_of(other, sizeof(other), backup, "");
+            if (!SDL_RemovePath(other) && list != NULL) SDL_IOprintf(list, "%s\n", backup);
         }
     }
     if (list != NULL) {
@@ -1248,6 +1332,30 @@ void Update_Install(void) {
 
 /* The new version, started from the same place (its own folder's program; the working folder stays the one this
    game was started in). */
+int Update_StartTextureMaintenance(int locale) {
+    const char *root=SDL_GetBasePath();
+    char exe[4096], language[4]; SDL_PathInfo info;
+    if(!root||SDL_getenv("BT4_TEXTURE_UPDATE_SKIP")||SDL_getenv("BT4_RENDER_TEST")||
+       SDL_getenv("BT3_REPLAY")||SDL_getenv("BT3_DEMO")||!Bt4Texture_NeedsUpdate(root))return 0;
+#ifdef _WIN32
+    SDL_snprintf(exe,sizeof(exe),"%sBT4decomp-setup.exe",root);
+#else
+    SDL_snprintf(exe,sizeof(exe),"%sBT4decomp-setup",root);
+#endif
+    if(!SDL_GetPathInfo(exe,&info)||info.type!=SDL_PATHTYPE_FILE)return 0;
+    SDL_snprintf(language,sizeof(language),"%d",locale>=0&&locale<=2?locale:0);
+    const char *args[]={exe,"--update-textures","--ui-language",language,NULL};
+    SDL_PropertiesID props=SDL_CreateProperties();
+    SDL_SetPointerProperty(props,SDL_PROP_PROCESS_CREATE_ARGS_POINTER,(void *)args);
+    SDL_SetStringProperty(props,SDL_PROP_PROCESS_CREATE_WORKING_DIRECTORY_STRING,root);
+    SDL_SetNumberProperty(props,SDL_PROP_PROCESS_CREATE_STDIN_NUMBER,SDL_PROCESS_STDIO_NULL);
+    SDL_SetBooleanProperty(props,SDL_PROP_PROCESS_CREATE_BACKGROUND_BOOLEAN,true);
+    SDL_Process *child=SDL_CreateProcessWithProperties(props);
+    SDL_DestroyProperties(props);
+    if(!child){fprintf(stderr,"bt3: texture maintenance could not start: %s\n",SDL_GetError());return 0;}
+    SDL_DestroyProcess(child);return 1;
+}
+
 int Update_Relaunch(void) {
     char exe[1300];
     const char *args[2];
@@ -1278,7 +1386,7 @@ int Update_Relaunch(void) {
     return 1;
 }
 
-/* At start: the .old files the last update left (by its list), and the leftovers of a download. */
+/* At start: the last update's recorded backups, including ones from legacy clients. */
 void Update_Cleanup(void) {
     char path[1300], *data, *line, *next, *keep;
     size_t size = 0, kept = 0;
@@ -1301,12 +1409,13 @@ void Update_Cleanup(void) {
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r' || line[len - 1] == ' ')) {
             len--; /* (also a list written by hand on Windows) */
         }
-        if (len <= 4 || len >= 512 || memcmp(line + len - 4, ".old", 4) != 0) {
-            continue; /* (only the update's own .old files, by their place in the folder) */
+        if (len <= 4 || len >= 512) {
+            continue;
         }
         memcpy(old, line, len);
         old[len] = '\0';
-        if (strstr(old, "..") != NULL) {
+        if (old[0] == '/' || strpbrk(old, "\\:") != NULL || strstr(old, "..") != NULL ||
+            (!is_rollback_name(old) && strcmp(old + len - 4, ".old") != 0)) {
             continue;
         }
         path_of(path, sizeof(path), old, "");
@@ -1336,7 +1445,7 @@ int Update_LastResult(const char **version) {
         size_t size = 0;
         char *data;
         read = 1;
-        folders();
+        Update_Cleanup();
         SDL_snprintf(path, sizeof(path), "%sresult.txt", sU.work);
         data = (char *)SDL_LoadFile(path, &size);
         if (data != NULL) {

@@ -21,6 +21,10 @@ extern int Port_NetSession(void); /* gs/net.c: no movies in an online session */
 
 extern char gPortMoviePath[512];
 extern int GsGpu_Enabled(void);
+#ifdef BT4_PS5_BUILD
+extern void *MpegCompat_SetErrorCallback(void *mpeg, void *callback, void *userdata);
+extern void MpegCompat_ClearErrorCallback(void *mpeg);
+#endif
 
 typedef struct Mpeg2 Mpeg2;
 extern Mpeg2 *Mpeg2_Open(const char *path);
@@ -54,11 +58,41 @@ static void movie_start(void) {
 }
 
 int sceMpegInit(void) { return 0; }
-int sceMpegCreate(void *mp, void *work, int size) { (void)mp; (void)work; (void)size; movie_close(); return 0; }
-int sceMpegDelete(void *mp) { (void)mp; movie_close(); return 0; }
+int sceMpegCreate(void *mp, void *work, int size) {
+    (void)work; (void)size;
+    movie_close();
+#ifdef BT4_PS5_BUILD
+    MpegCompat_ClearErrorCallback(mp);
+#else
+    (void)mp;
+#endif
+    return 0;
+}
+int sceMpegDelete(void *mp) {
+    movie_close();
+#ifdef BT4_PS5_BUILD
+    MpegCompat_ClearErrorCallback(mp);
+#else
+    (void)mp;
+#endif
+    return 0;
+}
 int sceMpegReset(void *mp) { (void)mp; movie_close(); return 0; }
-void *sceMpegAddCallback(void *mp, int type, void *cb, void *data) { (void)mp; (void)type; (void)cb; (void)data; return NULL; }
-void *sceMpegAddStrCallback(void *mp, int type, int ch, void *cb, void *data) { (void)mp; (void)type; (void)ch; (void)cb; (void)data; return NULL; }
+void *sceMpegAddCallback(void *mp, int type, void *cb, void *data) {
+#ifdef BT4_PS5_BUILD
+    /* Type 0 is the game's registered Movie_CbError. The software decoder
+     * calls it for malformed or unsupported extension headers. */
+    if (type == 0) return MpegCompat_SetErrorCallback(mp, cb, data);
+#endif
+    (void)mp; (void)type; (void)cb; (void)data;
+    return NULL;
+}
+void *sceMpegAddStrCallback(void *mp, int type, int ch, void *cb, void *data) {
+    /* The native decoder reads the PSS file directly. Calling the old M2V
+     * stream callback would feed an unused PS2 IPU ring and corrupt it. */
+    (void)mp; (void)type; (void)ch; (void)cb; (void)data;
+    return NULL;
+}
 int sceMpegDemuxPss(void *mp, void *data, int size) { (void)mp; (void)data; (void)size; return 0; }
 
 int sceMpegIsEnd(void *mp) {

@@ -5,6 +5,7 @@
  */
 #include <stdint.h>
 #include "port_host.h"
+#include "bt4_version.h"
 #include <stdio.h>
 #include <string.h>
 #ifdef _WIN32
@@ -387,6 +388,19 @@ void Port_VBlank(void) {
         if (Port_NetSession() || again) {
             gPortResim = warp || again; /* an online session's start-up up to the versus menu is not shown and not timed */
         }
+#ifdef BT4_SETTINGS_REDESIGN
+        if (!warp && !again) {
+            extern int Ui_TakeOptionsSound(void);
+            extern int Snd_PlaySeEx(unsigned int, int, int, int, int);
+            /* Use the common dialogue cues. Navigation plays a softer, higher tick. */
+            static const struct { int effect, volume, pitch; } cues[] = {
+                {4, 25, 384}, {4, 45, 0}, {5, 37, 0},
+            };
+            const unsigned int sound = (unsigned int)Ui_TakeOptionsSound();
+            if (sound < sizeof(cues)/sizeof(cues[0]))
+                Snd_PlaySeEx(1, cues[sound].effect, cues[sound].volume, 0, cues[sound].pitch);
+        }
+#endif
         {
             /* gs/gs_draw.c: the pictures of the tick that follow its first (in-between pictures and the real one):
                those due before this blank now, those due at it after the wait */
@@ -426,6 +440,10 @@ void Port_VBlank(void) {
     {
         extern void PortPanels_GameTick(void); /* fight_panels.c: what the side bars show of a fight */
         PortPanels_GameTick();
+    }
+    {
+        extern void PortMods_GameTick(void); /* mods_game.c: the script mods (gs/mods.c), after the fight panels */
+        PortMods_GameTick();
     }
     {   /* BT3_PAD_TABLE=<file>: what each pad read during the blank that ends here, 36 bytes per blank (the input
            of a session by blank and by pad: gs/net.c plays one player's column of it for its tests) */
@@ -547,6 +565,10 @@ static int pad_read(int socket, unsigned char *data) {
         PORT_HOST static int said = 0;
         Port_StateTouch(data, 18);
         if (fread(data, 1, 18, sPadPlay) == 18) {
+            if (getenv("BT4_RENDER_TEST") && getenv("BT4_EMOTE_WHEEL_TEST")) {
+                extern void PortInput_EmoteWheelTestPad(int, unsigned char *);
+                PortInput_EmoteWheelTestPad(socket, data);
+            }
             return 18;
         }
         if (!said) {

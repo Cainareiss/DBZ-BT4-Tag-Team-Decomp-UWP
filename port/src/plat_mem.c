@@ -142,7 +142,6 @@ int __wrap_main(int argc, char **argv) {
     void **dealloc = (void **)((uint8_t *)tib + 0x1478); /* TEB.DeallocationStack */
     void *base = tib->StackBase, *limit = tib->StackLimit, *old = *dealloc;
     uint8_t *stack;
-
     sArgc = argc;
     sArgv = argv;
     if (getenv("BT3_SIGN_TEST") != NULL) { /* testing the build key's signature (gs/net_match.c): prints and ends */
@@ -279,12 +278,25 @@ int __wrap_main(int argc, char **argv) {
 /* -------------------------------------------------------------------------------------------------------- Linux */
 #include <sys/mman.h>
 #include <unistd.h>
+#if defined(BT4_PS5_BUILD) && !defined(MAP_ANONYMOUS) && defined(MAP_ANON)
+#define MAP_ANONYMOUS MAP_ANON
+#endif
 
 static void map(uint32_t addr, uint32_t size, const char *what) {
-    void *p = mmap((void *)(uintptr_t)addr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
-                   -1, 0);
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#if defined(MAP_FIXED_NOREPLACE)
+    flags |= MAP_FIXED_NOREPLACE;
+#elif defined(BT4_PS5_BUILD) && defined(MAP_EXCL)
+    flags |= MAP_FIXED | MAP_EXCL;
+#elif !defined(BT4_PS5_BUILD)
+    flags |= MAP_FIXED_NOREPLACE;
+#endif
+    void *p = mmap((void *)(uintptr_t)addr, size, PROT_READ | PROT_WRITE, flags, -1, 0);
 
     if (p != (void *)(uintptr_t)addr) {
+        if (p != MAP_FAILED) {
+            munmap(p, size);
+        }
         fprintf(stderr, "bt3: cannot map %s at 0x%08X\n", what, addr);
         exit(2);
     }
@@ -305,7 +317,9 @@ static void map_heap(void) {
        Below the program at 0x20000000 on purpose: the C library's own heap starts at a random place in the
        gigabyte ABOVE the program, and a fixed address there (this stack used to be at 0x60000000) is sometimes
        taken, which stopped the program at start now and then. */
+#if !defined(BT4_PS5_BUILD)
 #include <malloc.h>
+#endif
 #include <pthread.h>
 #define STACK_BASE 0x02000000u
 #define STACK_SIZE 0x01000000u
@@ -319,7 +333,14 @@ PORT_HOST static char **sArgv = NULL;
 static void *game_thread(void *arg) {
     (void)arg;
     sGameStackTop = (uint8_t *)__builtin_frame_address(0);
+#if defined(BT4_PS5_BUILD)
+    extern void Bt4PS5_Checkpoint(const char *stage);
+    Bt4PS5_Checkpoint("game thread: entering game main");
+#endif
     sResult = __real_main(sArgc, sArgv);
+#if defined(BT4_PS5_BUILD)
+    Bt4PS5_Checkpoint("game thread: game main returned");
+#endif
     return NULL;
 }
 
@@ -329,6 +350,10 @@ int __wrap_main(int argc, char **argv) {
 
     sArgc = argc;
     sArgv = argv;
+#if defined(BT4_PS5_BUILD)
+    extern void Bt4PS5_Checkpoint(const char *stage);
+    Bt4PS5_Checkpoint("main wrapper: before game thread");
+#endif
     if (getenv("BT3_SIGN_TEST") != NULL) { /* testing the build key's signature (gs/net_match.c): prints and ends */
         extern int Match_SignTest(void);
         return Match_SignTest();
@@ -340,6 +365,11 @@ int __wrap_main(int argc, char **argv) {
         return 2;
     }
     pthread_join(th, NULL);
+#if defined(BT4_PS5_BUILD)
+    Bt4PS5_Checkpoint("main wrapper: game thread returned");
+    extern void Bt4PS5_Exit(int status) __attribute__((noreturn));
+    Bt4PS5_Exit(sResult);
+#endif
     return sResult;
 }
 #endif
@@ -392,7 +422,9 @@ static void Port_LoadGameData(void) {
     size_t listSize = 0, elfSize = 0, srcSize[2] = {0, 0};
     uint64_t hash = 0xCBF29CE484222325ull, want;
     uint32_t count, i, k;
-#ifdef _WIN32
+#if defined(BT4_PS5_BUILD)
+    long n = snprintf(exe, sizeof(exe), "/app0/BT4decomp");
+#elif defined(_WIN32)
     long n = (long)GetModuleFileNameA(NULL, exe, sizeof(exe) - 1);
 #elif defined(__APPLE__)
     uint32_t exeSize = sizeof(exe) - 1;
@@ -553,6 +585,18 @@ unsigned Port_GameBigAlloc(int size) {
 #endif
 }
 
+unsigned Port_GameBigCapacity(unsigned addr) {
+#if PORT_LOW_REGION
+    if (sLowArena != NULL && addr >= Port_Addr(sLowArena) + 16 && addr < Port_Addr(sLowNext)) {
+        const uint64_t *header = (const uint64_t *)Port_Ptr(addr) - 2;
+        return (unsigned)(header[0] - 16);
+    }
+#else
+    (void)addr;
+#endif
+    return 0;
+}
+
 /* 1 if `addr` was such a block (it is given back); 0: it is the game heap's (Heap_Free goes on). */
 int Port_GameBigFree(unsigned addr) {
 #if PORT_LOW_REGION
@@ -594,10 +638,52 @@ void Port_HeapRegion(uint8_t **base, uint32_t *size) {
     *size = HEAP_END - HEAP_BASE;
 }
 
+/* DMA lists normally live in the game heap or the port's asset arena. Check
+   other regions for static packets and stage data before following a link. */
+int Port_DmaReadable(uint32_t addr, uint32_t bytes) {
+    uint64_t end = (uint64_t)addr + bytes;
+    if (bytes == 0) return 1;
+    if (addr == 0 || end > UINT64_C(0x100000000)) return 0;
+    if (addr >= sHeapEnd - (HEAP_END - HEAP_BASE) && end <= sHeapEnd) return 1;
+#if PORT_LOW_REGION
+    if (sLowArena != NULL && addr >= Port_Addr(sLowArena) && end <= Port_Addr(sLowNext)) return 1;
+#endif
+#ifdef _WIN32
+    MEMORY_BASIC_INFORMATION region;
+    uintptr_t start = (uintptr_t)Port_Ptr(addr);
+    return VirtualQuery((void *)start, &region, sizeof(region)) != 0 &&
+           region.State == MEM_COMMIT && !(region.Protect & (PAGE_GUARD | PAGE_NOACCESS)) &&
+           bytes <= (uintptr_t)region.BaseAddress + region.RegionSize - start;
+#else
+    if (addr >= 0x70000000u && end <= 0x70004000u) return 1;
+#if PORT_LOW_REGION
+    if (addr >= STACK_BASE && end <= STACK_BASE + STACK_SIZE) return 1;
+#endif
+    const uintptr_t pageSize = (uintptr_t)getpagesize();
+    const uintptr_t start = (uintptr_t)Port_Ptr(addr);
+    size_t span = (size_t)(start & (pageSize - 1)) + bytes;
+    /* A DMA tag has a 16-bit quadword count. Even on 4 KB pages it can
+       cover at most 257 pages, including its initial offset. */
+    unsigned char pages[257];
+    if (span > sizeof(pages) * pageSize) return 0;
+#ifdef __APPLE__
+    return mincore((void *)(start & ~(pageSize - 1)), span, (char *)pages) == 0;
+#else
+    return mincore((void *)(start & ~(pageSize - 1)), span, pages) == 0;
+#endif
+#endif
+}
+
 #if PORT_LOW_REGION
 static void low_region_take(void);
 #endif
 __attribute__((constructor)) static void Port_MapMemory(void) {
+#if defined(BT4_PS5_BUILD)
+    extern void Bt4PS5_ProcessSetup(void);
+    extern void Bt4PS5_Checkpoint(const char *stage);
+    Bt4PS5_ProcessSetup();
+    Bt4PS5_Checkpoint("constructor: platform setup complete");
+#endif
 #ifdef _WIN32
     /* The program only works at the address it was linked for (the game's pointers are 4 bytes and absolute). It
        carries no relocation table, so Windows has to load it there; should it be somewhere else all the same (a
@@ -621,14 +707,22 @@ __attribute__((constructor)) static void Port_MapMemory(void) {
     window_aligned();
 #endif
     gPortStage = "reading the game's programs from gamedata";
+#if defined(BT4_PS5_BUILD)
+    Bt4PS5_Checkpoint("constructor: reading game data");
+#endif
     Port_LoadGameData();
     gPortStage = "reserving the game's memory";
+#if defined(BT4_PS5_BUILD)
+    Bt4PS5_Checkpoint("constructor: reserving game memory");
+#endif
 #if defined(__APPLE__)
     map(STACK_BASE, STACK_SIZE, "the game thread's stack");
     low_region_take(); /* the region of Port_LowAlloc, now (see there) */
 #elif defined(__x86_64__) && !defined(_WIN32)
+#if !defined(BT4_PS5_BUILD)
     mallopt(M_MMAP_MAX, 0);
     mallopt(M_ARENA_MAX, 1);
+#endif
     map(STACK_BASE, STACK_SIZE, "the game thread's stack");
     low_region_take(); /* the region of Port_LowAlloc, now (see there) */
 #endif
@@ -640,6 +734,9 @@ __attribute__((constructor)) static void Port_MapMemory(void) {
     map(0x12000000u, 0x2000, "the GS registers");
     map(0x70000000u, 0x4000, "the scratchpad");
     gPortStage = "memory ready, before the program's main";
+#if defined(BT4_PS5_BUILD)
+    Bt4PS5_Checkpoint("constructor: game memory ready");
+#endif
 }
 
 /* The game's malloc (include/port_compat.h renames it): a bump allocator over the heap region, 16-byte aligned. */
@@ -677,6 +774,29 @@ static void low_region_take(void) {
         sLowArena = map_at(LOW_ARENA_BASE, LOW_ARENA_SIZE); /* (pages are only taken as they are first used) */
         if (sLowArena == NULL) {
             fprintf(stderr, "bt3: the window has no room for the port's own blocks\n");
+            exit(2);
+        }
+#elif defined(BT4_PS5_BUILD)
+        /* Prospero does not provide Linux's MAP_32BIT or MAP_NORESERVE. Ask
+           for the deterministic game window without replacing any mapping. */
+#if defined(MAP_FIXED_NOREPLACE)
+        sLowArena = mmap((void *)(uintptr_t)LOW_ARENA_BASE, LOW_ARENA_SIZE,
+                         PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+#elif defined(MAP_EXCL)
+        sLowArena = mmap((void *)(uintptr_t)LOW_ARENA_BASE, LOW_ARENA_SIZE,
+                         PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_EXCL, -1, 0);
+#else
+        sLowArena = mmap((void *)(uintptr_t)LOW_ARENA_BASE, LOW_ARENA_SIZE,
+                         PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (sLowArena != (uint8_t *)(uintptr_t)LOW_ARENA_BASE && sLowArena != MAP_FAILED) {
+            munmap(sLowArena, LOW_ARENA_SIZE);
+            sLowArena = MAP_FAILED;
+        }
+#endif
+        if (sLowArena == MAP_FAILED || sLowArena != (uint8_t *)(uintptr_t)LOW_ARENA_BASE) {
+            fprintf(stderr, "bt4: Prospero could not reserve the low game-address arena\n");
             exit(2);
         }
 #else
