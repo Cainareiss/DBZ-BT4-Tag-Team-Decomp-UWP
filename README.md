@@ -10,10 +10,12 @@ the PS5's x86-64 runtime; the app does not launch a Windows executable.
 - The native executable builds and links with zero unresolved symbols.
 - A complete `PPSA99854.exfat` image has passed exFAT, source-content, and
   byte-for-byte copy checks on the build machine.
-- The first image closed immediately on a PS5 running firmware 13.60. The
-  latest build adds startup checkpoints, a writable-data fallback, and a
-  crash report outside the read-only image. **The new build still needs a
-  console test; gameplay is not yet confirmed.**
+- A PS5 firmware 13.60 test of the diagnostic image reached checkpoint 009
+  (`reserving game memory`) and exited with status 2. The PS2 heap's 4 KiB
+  start was not aligned to the PS5's 16 KiB virtual-memory page size.
+- The heap mapping is now page-aligned and each mapping writes a startup
+  checkpoint. **The corrected image still needs a console test; gameplay is
+  not yet confirmed.**
 - Native rendering uses SDL3 GPU and PS5 RADV/Vulkan. Controller input,
   vibration, and audio use the PS5 platform APIs. Their runtime behavior
   remains subject to hardware testing.

@@ -38,6 +38,13 @@ immediately after launch. The subsequent diagnostic build has not yet been
 tested on the console, so gameplay, input, audio and firmware loader
 compatibility remain unverified.
 
+The diagnostic image was then tested on firmware 13.60. It reached startup
+checkpoint 009 (game-memory reservation) and exited with status 2. The PS2
+heap began at `0x003BE000`, which is not aligned to the PS5's 16 KiB page
+size. The native mapping now includes its containing page while the game's
+heap addresses stay unchanged. Each mapping logs its result and `errno` on
+failure. The corrected image still needs a console test.
+
 ## exFAT image on WSL1
 
 WSL1 has no loop device for `make-exfat-image.sh`. Install MkPFS 1.1.0 in a

@@ -15,6 +15,11 @@
 #include "port_addr.h"
 #include <stdint.h>
 #include <stdio.h>
+#if defined(BT4_PS5_BUILD)
+#include <errno.h>
+#include <ps5platform/kernel.h>
+extern void Bt4PS5_Checkpoint(const char *stage);
+#endif
 #include <stdlib.h>
 #include <string.h>
 
@@ -294,16 +299,37 @@ static void map(uint32_t addr, uint32_t size, const char *what) {
     void *p = mmap((void *)(uintptr_t)addr, size, PROT_READ | PROT_WRITE, flags, -1, 0);
 
     if (p != (void *)(uintptr_t)addr) {
+#if defined(BT4_PS5_BUILD)
+        const int map_errno = p == MAP_FAILED ? errno : 0;
+        char stage[160];
+        (void)snprintf(stage, sizeof(stage), "map FAILED: %s 0x%08X+0x%X got=%p errno=%d",
+                       what, addr, size, p, map_errno);
+        Bt4PS5_Checkpoint(stage);
+#endif
         if (p != MAP_FAILED) {
             munmap(p, size);
         }
         fprintf(stderr, "bt3: cannot map %s at 0x%08X\n", what, addr);
         exit(2);
     }
+#if defined(BT4_PS5_BUILD)
+    char stage[160];
+    (void)snprintf(stage, sizeof(stage), "map ready: %s 0x%08X+0x%X", what, addr, size);
+    Bt4PS5_Checkpoint(stage);
+#endif
 }
 
 static void map_heap(void) {
+#if defined(BT4_PS5_BUILD)
+    /* PS5 mmap requires a 16 KiB aligned address. The PS2 heap begins on a
+       4 KiB boundary; map its containing page, but retain the game's own
+       HEAP_BASE/HEAP_FIRST addresses for allocations and save states. */
+    const uint32_t page = (uint32_t)PS5_KERNEL_PAGE_SIZE;
+    const uint32_t base = HEAP_BASE & ~(page - 1u);
+    map(base, HEAP_END - base, "the game heap");
+#else
     map(HEAP_BASE, HEAP_END - HEAP_BASE, "the game heap");
+#endif
 }
 
 #ifdef __x86_64__
@@ -796,9 +822,15 @@ static void low_region_take(void) {
         }
 #endif
         if (sLowArena == MAP_FAILED || sLowArena != (uint8_t *)(uintptr_t)LOW_ARENA_BASE) {
+            const int map_errno = sLowArena == MAP_FAILED ? errno : 0;
+            char stage[160];
+            (void)snprintf(stage, sizeof(stage), "map FAILED: low port arena 0x%08X+0x%X got=%p errno=%d",
+                           LOW_ARENA_BASE, LOW_ARENA_SIZE, sLowArena, map_errno);
+            Bt4PS5_Checkpoint(stage);
             fprintf(stderr, "bt4: Prospero could not reserve the low game-address arena\n");
             exit(2);
         }
+        Bt4PS5_Checkpoint("map ready: low port arena 0x13000000+0xC000000");
 #else
         sLowArena = mmap((void *)(uintptr_t)LOW_ARENA_BASE, LOW_ARENA_SIZE, PROT_READ | PROT_WRITE,
                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
